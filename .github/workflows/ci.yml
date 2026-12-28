@@ -23,6 +23,8 @@ jobs:
       - run: npm run tauri -- icon icon.svg
       - run: npm run build
       - run: node --test scripts/release.test.mjs
+      - name: Check media tools used by native encode tests
+        run: ffmpeg -version && ffprobe -version
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Check release configuration
         run: SHIPWRIGHT_VERSION=0.1.999 SHIPWRIGHT_CHANNEL=nightly SHIPWRIGHT_SIGNED=0 node scripts/configure-build.mjs

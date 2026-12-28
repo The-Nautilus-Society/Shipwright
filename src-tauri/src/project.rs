@@ -19,9 +19,16 @@ pub struct Subtitle { pub path: String, pub language: String, #[serde(flatten)] 
 #[serde(rename_all="camelCase")]
 pub struct Clip {
     pub path: String, pub label: String, pub duration_ms: u64, pub repeats: u32,
+    #[serde(default)] pub trim_start_ms: u64,
+    #[serde(default)] pub trim_end_ms: Option<u64>,
     pub chapter: bool, pub streams: Vec<Stream>, pub subtitles: Vec<Subtitle>,
     #[serde(flatten)] pub identity:crate::identity::MediaIdentity,
     #[serde(default)] pub warnings: Vec<String>,
+}
+impl Clip {
+    pub fn trim_end(&self) -> u64 { self.trim_end_ms.unwrap_or(self.duration_ms) }
+    pub fn is_trimmed(&self) -> bool { self.trim_start_ms != 0 || self.trim_end() != self.duration_ms }
+    pub fn effective_duration(&self) -> u64 { self.trim_end().saturating_sub(self.trim_start_ms) }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -47,7 +54,7 @@ fn language_code(s:&str)->bool{s.len()==3&&s.bytes().all(|b|b.is_ascii_lowercase
 fn optional_language(s:&str)->bool{s.is_empty()||language_code(s)}
 #[derive(Clone, Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct ExportJob { pub directory: String, pub args: Vec<String>, pub duration_ms: u64, pub languages: Vec<String> }
+pub struct ExportJob { pub directory: String, pub args: Vec<String>, pub duration_ms: u64, pub languages: Vec<String>, #[serde(skip)] pub expected_frames: Option<u64> }
 
 impl Project {
     pub fn validate(&self) -> Result<()> {
@@ -59,6 +66,9 @@ impl Project {
             || t.video_title.len()>1024 || t.video_title.chars().any(char::is_control) {return Err("Use three-letter lowercase language codes and a plain video track title.".into())}
         for c in &self.clips {
             if !Path::new(&c.path).is_absolute() || !video_file(Path::new(&c.path)) || c.duration_ms == 0 || !(1..=100).contains(&c.repeats) { return Err(format!("Invalid duration or repeat count: {}", c.label)); }
+            if c.trim_end()>c.duration_ms || c.trim_start_ms>=c.trim_end() || (c.is_trimmed() && c.effective_duration()<17) {
+                return Err(format!("Invalid trim for {}: select at least 17 ms within the original clip.",c.label));
+            }
             if c.subtitles.iter().any(|s| !Path::new(&s.path).is_absolute() || !Path::new(&s.path).extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) || !s.language.bytes().all(|b| b.is_ascii_lowercase()) || s.language.len()!=3) { return Err("Subtitle language must be a three-letter code".into()); }
         }
         Ok(())
@@ -212,7 +222,7 @@ fn assemble_import(mut paths:Vec<PathBuf>,subs:Vec<PathBuf>,source_directory:Str
         let candidates:Vec<_>=subs.iter().filter(|s|s.parent()==p.parent()||p.parent().is_some_and(|d|is_upscaled(d)&&s.parent().is_some_and(|sd|sd.parent()==d.parent()&&sd.file_name().is_some_and(|n|n.eq_ignore_ascii_case("original"))))).cloned().collect();
         let (subtitles,warnings)=unique_subtitles(&p,&candidates);
         for sub in &subtitles {let key=subtitle_key(Path::new(&sub.path));matched.extend(candidates.iter().filter(|p|subtitle_key(p)==key).cloned());}
-        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(&p),duration_ms,repeats:1,chapter:true,streams,subtitles,warnings,identity:Default::default()});
+        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(&p),duration_ms,repeats:1,trim_start_ms:0,trim_end_ms:None,chapter:true,streams,subtitles,warnings,identity:Default::default()});
     }
     if clips.is_empty(){return Err(if errors.is_empty(){"No video clips in the selected folder or files.".into()}else{errors.join("\n")})}
     let unmatched_subtitles=subs.iter().filter(|p|!matched.contains(*p)).map(|p|p.to_string_lossy().into_owned()).collect();
@@ -267,10 +277,23 @@ fn validate_streams(p: &Project) -> Result<()> {
     }
     Ok(())
 }
-pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
+fn cut_units(ms:u64,rate:u64)->Result<u64>{
+    ms.checked_mul(rate).map(|n|n.div_ceil(1000)).ok_or("Trim offset overflow".into())
+}
+fn timeline_units(ms:u64,rate:u64)->Result<u64>{
+    ms.checked_mul(rate).and_then(|n|n.checked_add(500)).map(|n|n/1000).ok_or("Timeline duration overflow".into())
+}
+pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<ExportJob>{
     p.validate()?; validate_streams(p)?;
     if !directory.is_absolute() || !directory.is_dir() { return Err("Select an existing output directory".into()); }
+    let trimmed=p.clips.iter().any(Clip::is_trimmed);
     let mut concat="ffconcat version 1.0\n".to_owned();
+    let mut graph=String::new();
+    let mut inputs=Vec::new();
+    let audio=p.clips[0].streams.iter().find(|s|s.codec_type=="audio");
+    let sample_rate=if trimmed {
+        audio.map(|s|s.sample_rate.as_deref().and_then(|s|s.parse::<u64>().ok()).filter(|n|*n>0&&*n<=384000).ok_or("Unknown audio sample rate")).transpose()?
+    }else{None};
     let mut metadata=";FFMETADATA1\n".to_owned();
     let mut all_cues: BTreeMap<String,Vec<(u64,u64,String)>>=BTreeMap::new();
     let mut cursor=0u64;
@@ -286,21 +309,56 @@ pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
         }
         let start=cursor;
         for _ in 0..clip.repeats {
-            concat.push_str(&escape_concat(&clip.path)?);
+            let next=cursor.checked_add(clip.effective_duration()).ok_or("Timeline duration overflow")?;
+            if trimmed {
+                // ponytail: independent decoded inputs keep seeking/repeats exact and avoid temporary re-encodes.
+                // Limit concurrent input decoders and Windows command size; large jobs should be split.
+                if inputs.len()>=64 { return Err("Trimmed exports support at most 64 clip occurrences (including repeats); split a larger project into smaller exports.".into()); }
+                escape_concat(&clip.path)?;
+                let i=inputs.len();
+                inputs.push(clip.path.clone());
+                let frames=timeline_units(next,60)?-timeline_units(cursor,60)?;
+                if frames==0{return Err("A clip occurrence is shorter than one output frame; adjust the trim.".into())}
+                let start_frame=cut_units(clip.trim_start_ms,60)?;
+                let end_frame=cut_units(clip.trim_end(),60)?;
+                // Resample before trimming, so even lower-frame-rate inputs have a 60 fps sampling grid.
+                // At most two cloned boundary frames cover rounding without extending source content past the cut.
+                graph.push_str(&format!("[{i}:v:0]fps=60:start_time=0,trim=start_frame={start_frame}:end_frame={end_frame},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/(60*TB)[v{i}];\n"));
+                if let Some(rate)=sample_rate {
+                    let samples=timeline_units(next,rate)?-timeline_units(cursor,rate)?;
+                    let start_sample=cut_units(clip.trim_start_ms,rate)?;
+                    let end_sample=cut_units(clip.trim_end(),rate)?;
+                    graph.push_str(&format!("[{i}:a:0]aresample=first_pts=0,atrim=start_sample={start_sample}:end_sample={end_sample},asetpts=N/SR/TB,apad=whole_len={samples},atrim=end_sample={samples}[a{i}];\n"));
+                }
+            } else { concat.push_str(&escape_concat(&clip.path)?); }
             for (lang,cues) in &subtitles {
-                for (a,b,text) in cues {all_cues.entry(lang.clone()).or_default().push((cursor+a,cursor+b,text.clone()));}
+                for (a,b,text) in cues {
+                    let a=(*a).max(clip.trim_start_ms);
+                    let b=(*b).min(clip.trim_end());
+                    if a<b { all_cues.entry(lang.clone()).or_default().push((cursor+(a-clip.trim_start_ms),cursor+(b-clip.trim_start_ms),text.clone())); }
+                }
             }
-            cursor=cursor.checked_add(clip.duration_ms).ok_or("Timeline duration overflow")?;
+            cursor=next;
         }
         if clip.chapter { metadata.push_str(&format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={cursor}\ntitle={}\n",metadata_value(&clip.label))); }
     }
     // Create a fresh job folder. Existing output files and source footage are never overwritten.
     let folder=tempfile::Builder::new().prefix("shipwright-job-").tempdir_in(directory).map_err(err)?;
     let dir=folder.path();
-    fs::write(dir.join("inputs.ffconcat"),concat).map_err(err)?;
+    if !trimmed{fs::write(dir.join("inputs.ffconcat"),concat).map_err(err)?;}
+
     fs::write(dir.join("chapters.ffmetadata"),metadata).map_err(err)?;
     let mut args=p.encoder.global_args();
-    args.extend(["-n".into(),"-f".into(),"concat".into(),"-safe".into(),"0".into(),"-i".into(),"inputs.ffconcat".into(),"-f".into(),"ffmetadata".into(),"-i".into(),"chapters.ffmetadata".into()]);
+    args.push("-n".into());
+    let metadata_index=if trimmed {
+        args.extend(["-filter_complex_threads".into(),"1".into()]);
+        for path in &inputs{args.extend(["-threads".into(),"1".into(),"-i".into(),path.clone()]);}
+        inputs.len()
+    }else{
+        args.extend(["-f".into(),"concat".into(),"-safe".into(),"0".into(),"-i".into(),"inputs.ffconcat".into()]);
+        1
+    };
+    args.extend(["-f".into(),"ffmetadata".into(),"-i".into(),"chapters.ffmetadata".into()]);
     let source_languages:Vec<_>=all_cues.keys().cloned().collect();
     for (lang,cues) in all_cues {
         let mut srt=String::new();
@@ -309,7 +367,17 @@ pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
         fs::write(dir.join(&filename),srt).map_err(err)?;
         args.extend(["-i".into(),filename]);
     }
-    args.extend(["-map".into(),"0:v:0".into(),"-map".into(),"0:a:0?".into(),"-map_metadata".into(),"1".into(),"-map_chapters".into(),"1".into()]);
+    if trimmed {
+        args.extend([crate::encoders::filter_graph_file_option(ffmpeg)?.into(),"trim.ffgraph".into(),"-map".into(),"[outv]".into()]);
+        if audio.is_some(){args.extend(["-map".into(),"[outa]".into()]);}
+    }else{args.extend(["-map".into(),"0:v:0".into(),"-map".into(),"0:a:0?".into()]);}
+    args.extend(["-map_metadata".into(),metadata_index.to_string(),"-map_chapters".into(),metadata_index.to_string()]);
+    // Filtergraph outputs do not inherit source stream tags automatically. Match
+    // the untrimmed concat path's first-source metadata before explicit overrides.
+    if trimmed {
+        args.extend(["-map_metadata:s:v:0".into(),"0:s:v:0".into()]);
+        if audio.is_some(){args.extend(["-map_metadata:s:a:0".into(),"0:s:a:0".into()]);}
+    }
     let t=&p.tracks;
     if !t.video_language.is_empty(){args.extend(["-metadata:s:v:0".into(),format!("language={}",t.video_language)])}
     if p.clips[0].streams.iter().any(|s|s.codec_type=="audio")&&!t.audio_language.is_empty(){args.extend(["-metadata:s:a:0".into(),format!("language={}",t.audio_language)])}
@@ -322,16 +390,31 @@ pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
     let mut languages=Vec::new();
     for (i,source) in source_languages.iter().enumerate() {
         let lang=t.subtitle_languages.get(source).filter(|s|!s.is_empty()).unwrap_or(source);
-        args.extend(["-map".into(),format!("{}:s:0",i+2),format!("-metadata:s:s:{i}"),format!("language={lang}")]);
+        args.extend(["-map".into(),format!("{}:s:0",i+metadata_index+1),format!("-metadata:s:s:{i}"),format!("language={lang}")]);
         languages.push(lang.clone());
     }
     let filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps=60",c.width,c.height,c.x,c.y)} else {"fps=60".into()};
-    args.extend(p.encoder.video_args(filter,p.crf,&p.preset));
+    let mut video_args=p.encoder.video_args(filter,p.crf,&p.preset);
+    if trimmed {
+        for i in 0..inputs.len(){graph.push_str(&format!("[v{i}]"));}
+        graph.push_str(&format!("concat=n={}:v=1:a=0,setpts=N/(60*TB),{}[outv]",inputs.len(),video_args[1]));
+        if audio.is_some(){
+            graph.push_str(";\n");
+            for i in 0..inputs.len(){graph.push_str(&format!("[a{i}]"));}
+            graph.push_str(&format!("concat=n={}:v=0:a=1[outa]",inputs.len()));
+        }
+        fs::write(dir.join("trim.ffgraph"),graph).map_err(err)?;
+        video_args.drain(..2); // Already placed the encoder-specific filter (including QSV upload) in the graph.
+    }
+    args.extend(video_args);
     args.extend(["-tag:v".into(),"hvc1".into(),"-c:a".into(),"aac".into(),"-b:a".into(),"192k".into(),"-c:s".into(),"mov_text".into(),"-movflags".into(),"+faststart".into(),"output.mp4".into()]);
+    if trimmed && args.iter().map(|s|s.encode_utf16().count()*2+3).sum::<usize>()>24000 {
+        return Err("Trimmed export command is too long for portable Windows execution; split the project or shorten input paths.".into());
+    }
     fs::write(dir.join("ffmpeg-args.json"),serde_json::to_vec_pretty(&args).map_err(err)?).map_err(err)?;
     fs::write(dir.join("run.ps1"),"param([string]$FFmpeg='ffmpeg')\nPush-Location -LiteralPath $PSScriptRoot\ntry { $encodeArgs = Get-Content -Raw -LiteralPath 'ffmpeg-args.json' | ConvertFrom-Json; & $FFmpeg @encodeArgs; if ($LASTEXITCODE -ne 0) { throw ('FFmpeg failed: '+$LASTEXITCODE) } } finally { Pop-Location }\n").map_err(err)?;
     let dir=folder.keep();
-    Ok(ExportJob{directory:dir.to_string_lossy().into_owned(),args,duration_ms:cursor,languages})
+    Ok(ExportJob{directory:dir.to_string_lossy().into_owned(),args,duration_ms:cursor,languages,expected_frames:if trimmed{Some(timeline_units(cursor,60)?)}else{None}})
 }
 
 #[cfg(test)]
@@ -364,6 +447,130 @@ mod tests {
     }
     #[test] fn timing(){let cues=parse_srt("1\r\n00:00:00,500 --> 00:00:01,250\r\nTest\r\n",2000).unwrap(); assert_eq!(cues,vec![(500,1250,"Test".into())]); assert_eq!(stamp(2500),"00:00:02,500"); assert!(parse_srt("1\n00:00:00,500 --> 00:00:02,250\nTest",2000).is_err());}
     #[test]
+    fn decoded_trim_export_preserves_timing_and_sources() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err() { return; }
+        for with_audio in [true,false] {
+            let tmp=tempfile::tempdir().unwrap();
+            let mut originals=Vec::new();
+            for (name,color,frequency) in [("first","red","440"),("second","blue","880")] {
+                let path=tmp.path().join(format!("{name}.mp4"));
+                let mut cmd=Command::new("ffmpeg");
+                cmd.args(["-v","error","-f","lavfi","-i",&format!("color=c={color}:s=64x64:r=24:d=1")]);
+                if with_audio {cmd.args(["-f","lavfi","-i",&format!("sine=frequency={frequency}:sample_rate=48000:duration=1"),"-af","volume=0:enable='lt(t,0.100)+gte(t,0.750)'","-c:a","aac","-metadata:s:a:0","language=deu","-metadata:s:a:0","handler_name=Original audio","-shortest"]);}
+                // Keyframe at time zero is GREEN; outside the trim range is green as well.
+                // The chosen cuts are inter-frame, so accidentally using ffconcat inpoint would leak green.
+                let limits=if name=="first"{"lt(t,0.125)+gte(t,0.642)"}else{"lt(t,0.200)+gte(t,0.750)"};
+                let out=cmd.args(["-vf",&format!("drawbox=x=0:y=0:w=iw:h=ih:color=green:t=fill:enable='{limits}'"),"-c:v","libx264","-pix_fmt","yuv420p","-g","24","-metadata:s:v:0","language=fra","-metadata:s:v:0","handler_name=Original video"]).arg(&path).output().unwrap();
+                assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+                originals.push((path.clone(),fs::read(path).unwrap()));
+            }
+            fs::write(tmp.path().join("first.eng.srt"),"1\n00:00:00,010 --> 00:00:00,100\nExcluded\n\n2\n00:00:00,100 --> 00:00:00,200\nStart overlap\n\n3\n00:00:00,600 --> 00:00:00,900\nEnd overlap\n").unwrap();
+            fs::write(tmp.path().join("second.eng.srt"),"1\n00:00:00,250 --> 00:00:00,500\nSecond\n").unwrap();
+            let clips=import_dir(tmp.path(),"ffprobe").unwrap().clips;
+            let mut p=Project{version:1,name:"Trimmed".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+            assert_eq!(p.clips.len(),2);
+            assert!(!p.clips[0].is_trimmed());
+            let mut old=serde_json::to_value(&p).unwrap();
+            for c in old["clips"].as_array_mut().unwrap(){let c=c.as_object_mut().unwrap();c.remove("trimStartMs");c.remove("trimEndMs");}
+            let old:Project=serde_json::from_value(old).unwrap();assert!(!old.clips[0].is_trimmed());
+            let mut full=old.clone();
+            full.clips[0].trim_end_ms=Some(full.clips[0].duration_ms);full.clips[0].repeats=65;
+            assert!(!full.clips[0].is_trimmed());
+            let full_job=export(&full,tmp.path(),"missing-ffmpeg-must-not-be-probed","ffprobe").unwrap();
+            assert!(full_job.expected_frames.is_none());
+            assert!(Path::new(&full_job.directory).join("inputs.ffconcat").is_file());
+            p.clips[0].trim_start_ms=125;p.clips[0].trim_end_ms=Some(642);p.clips[0].repeats=2;
+            p.clips[1].trim_start_ms=233;p.clips[1].trim_end_ms=Some(750);
+            // Blank language and title settings preserve the first source tags.
+            let preserved=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+            let tags_dir=Path::new(&preserved.directory);
+            let run=Command::new("ffmpeg").current_dir(tags_dir).args(["-v","error","-nostdin"]).args(&preserved.args).output().unwrap();
+            assert!(run.status.success(),"{}",String::from_utf8_lossy(&run.stderr));
+            let probe=Command::new("ffprobe").args(["-v","error","-show_streams","-of","json"]).arg(tags_dir.join("output.mp4")).output().unwrap();
+            let tags:serde_json::Value=serde_json::from_slice(&probe.stdout).unwrap();
+            let streams=tags["streams"].as_array().unwrap();
+            assert!(streams.iter().any(|s|s["codec_type"]=="video"&&s["tags"]["language"]=="fra"&&s["tags"]["handler_name"]=="Original video"));
+            if with_audio { assert!(streams.iter().any(|s|s["codec_type"]=="audio"&&s["tags"]["language"]=="deu"&&s["tags"]["handler_name"]=="Original audio")); }
+            p.tracks.video_language="eng".into();p.tracks.video_title="Overridden title".into();
+            p.tracks.audio_language="jpn".into();p.tracks.subtitle_languages.insert("eng".into(),"fra".into());
+            p.validate().unwrap();
+            let mut invalid=p.clone();invalid.clips[0].trim_end_ms=Some(130);assert!(invalid.validate().is_err());
+            invalid.clips[0].trim_end_ms=Some(1001);assert!(invalid.validate().is_err());
+            invalid.clips[0].trim_end_ms=Some(100);assert!(invalid.validate().is_err());
+            let job=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+            #[cfg(unix)]
+            if with_audio {
+                use std::os::unix::fs::PermissionsExt;
+                let help=Command::new("ffmpeg").args(["-hide_banner","-h","full"]).output().unwrap();
+                if String::from_utf8_lossy(&help.stdout).contains("-filter_complex_script") {
+                    let wrapper=tmp.path().join("legacy-ffmpeg");
+                    fs::write(&wrapper,"#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = '-/filter_complex' ] && exit 1; done\nexec ffmpeg \"$@\"\n").unwrap();
+                    fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
+                    let legacy=export(&p,tmp.path(),wrapper.to_str().unwrap(),"ffprobe").unwrap();
+                    assert!(legacy.args.iter().any(|a|a=="-filter_complex_script"));
+                    let out=Command::new(&wrapper).current_dir(&legacy.directory).args(["-v","error","-nostdin"]).args(&legacy.args).output().unwrap();
+                    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+                    crate::encoders::verify_main10_frames(&Path::new(&legacy.directory).join("output.mp4"),"ffprobe",Some(93)).unwrap();
+                }
+                assert!(export(&p,tmp.path(),"missing-ffmpeg-must-return-error","ffprobe").err().unwrap().contains("cannot load a trim filter graph"));
+            }
+            assert_eq!(job.expected_frames,Some(93));assert_eq!(job.duration_ms,1551);
+            let dir=Path::new(&job.directory);
+            assert!(!dir.join("inputs.ffconcat").exists());
+            let cues=fs::read_to_string(dir.join("subtitles-eng.srt")).unwrap();
+            assert!(!cues.contains("Excluded"));
+            assert!(cues.contains("00:00:00,000 --> 00:00:00,075"));
+            assert!(cues.contains("00:00:00,475 --> 00:00:00,517"));
+            assert!(cues.contains("00:00:00,517 --> 00:00:00,592"));
+            assert!(cues.contains("00:00:01,051 --> 00:00:01,301"));
+            let chapters=fs::read_to_string(dir.join("chapters.ffmetadata")).unwrap();
+            assert!(chapters.contains("START=0\nEND=1034"));assert!(chapters.contains("START=1034\nEND=1551"));
+            let runner=crate::encoding::Runner::default();
+            runner.remember(job.clone(),"ffmpeg","ffprobe").unwrap();runner.start("ffmpeg","ffprobe").unwrap();
+            for _ in 0..120{if !["running","verifying","cancelling"].contains(&runner.status().unwrap().state.as_str()){break;}std::thread::sleep(std::time::Duration::from_millis(100));}
+            assert_eq!(runner.status().unwrap().state,"complete","{}",fs::read_to_string(dir.join("ffmpeg.log")).unwrap());
+            let output=dir.join("output.mp4");
+            let result=Command::new("ffprobe").args(["-v","error","-show_streams","-show_chapters","-show_format","-of","json"]).arg(&output).output().unwrap();
+            let meta:serde_json::Value=serde_json::from_slice(&result.stdout).unwrap();
+            let streams=meta["streams"].as_array().unwrap();
+            let v=streams.iter().find(|s|s["codec_type"]=="video").unwrap();
+            assert_eq!(v["codec_name"],"hevc");assert_eq!(v["profile"],"Main 10");assert_eq!(v["r_frame_rate"],"60/1");assert_eq!(v["nb_frames"],"93");
+            assert_eq!(v["tags"]["language"],"eng");assert_eq!(v["tags"]["handler_name"],"Overridden title");
+            assert_eq!(streams.iter().filter(|s|s["codec_type"]=="audio").count(),usize::from(with_audio));
+            if with_audio {let a=streams.iter().find(|s|s["codec_type"]=="audio").unwrap();assert_eq!(a["tags"]["language"],"jpn");assert!((a["duration"].as_str().unwrap().parse::<f64>().unwrap()-1.551).abs()<0.03);
+                // The untrimmed beginning is silent. Check decoded audio actually starts inside the retained sound.
+                let pcm=Command::new("ffmpeg").args(["-v","error","-i"]).arg(&output).args(["-map","0:a:0","-t","0.06","-f","s16le","pipe:1"]).output().unwrap();
+                assert!(pcm.status.success()&&pcm.stdout.len()>100);
+                let audible=pcm.stdout.chunks_exact(2).filter(|b|i16::from_le_bytes([b[0],b[1]]).unsigned_abs()>200).count();
+                assert!(audible>pcm.stdout.len()/8,"audio trim retained silence");
+            }
+            assert!(streams.iter().any(|s|s["codec_type"]=="subtitle"&&s["tags"]["language"]=="fra"));
+            let d=meta["format"]["duration"].as_str().unwrap().parse::<f64>().unwrap();assert!((d-1.551).abs()<0.04,"{meta}");
+            assert_eq!(meta["chapters"][0]["end_time"],"1.034000");
+            assert_eq!(meta["chapters"][1]["start_time"],"1.034000");
+            for (at,red) in [("0.000",true),("0.100",true),("0.517",true),("0.700",true),("1.100",false),("1.200",false)] {
+                let frame=Command::new("ffmpeg").args(["-v","error","-ss",at,"-i"]).arg(&output).args(["-frames:v","1","-vf","scale=1:1","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).output().unwrap();
+                assert!(frame.status.success()&&frame.stdout.len()==3);
+                assert_eq!(frame.stdout[0]>frame.stdout[2],red);
+                assert!(frame.stdout[if red{0}else{2}]>frame.stdout[1],"trim leaked discarded green frame at {at}: {:?}",frame.stdout);
+            }
+            let mut oversized=p.clone();oversized.clips[0].repeats=63;
+            let maximum=export(&oversized,tmp.path(),"ffmpeg","ffprobe").unwrap();
+            assert_eq!(maximum.duration_ms,64*517);
+            oversized.clips[0].repeats=64;
+            assert!(export(&oversized,tmp.path(),"ffmpeg","ffprobe").err().unwrap().contains("64 clip occurrences"));
+            for (path,bytes) in originals {assert_eq!(fs::read(path).unwrap(),bytes);}
+            for encoder in [crate::encoders::Encoder::Nvenc,crate::encoders::Encoder::Amf,crate::encoders::Encoder::Qsv] {
+                p.encoder.selected=encoder;
+                let plan=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+                let graph=fs::read_to_string(Path::new(&plan.directory).join("trim.ffgraph")).unwrap();
+                assert!(graph.contains("format=p010le"));
+                assert_eq!(graph.contains("hwupload=extra_hw_frames=32"),encoder==crate::encoders::Encoder::Qsv);
+                assert!(!plan.args.iter().any(|a|a=="-vf"));
+            }
+        }
+    }
+    #[test]
     fn synthetic_export_round_trip() {
         if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err() { return; }
         let tmp=tempfile::tempdir().unwrap();
@@ -383,7 +590,7 @@ mod tests {
         p.tracks.video_language="und".into();p.tracks.audio_language="jpn".into();p.tracks.hard_subtitle_language="eng".into();p.tracks.video_title="Synthetic video".into();
         p.tracks.subtitle_languages.insert("eng".into(),"fra".into());
         p.tracks.subtitle_languages.insert("zho".into(),"eng".into());
-        let job=export(&p,tmp.path(),"ffprobe").unwrap();
+        let job=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
         let subtitles=fs::read_to_string(Path::new(&job.directory).join("subtitles-eng.srt")).unwrap();
         assert!(subtitles.contains("00:00:01,200 --> 00:00:01,700"));
         assert_eq!(job.duration_ms,2000);

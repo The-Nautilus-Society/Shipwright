@@ -123,3 +123,5 @@ main{grid-template-columns:minmax(0,1fr) 9px clamp(315px,var(--board-width,47%),
 @media(max-width:760px){main{display:flex;flex-direction:column;overflow-y:auto}.workspace{overflow:visible;flex:none;padding-right:0}.board{min-height:350px;height:480px;flex:none}.splitter.vertical{display:none}.previewFooter{flex-wrap:wrap}.previewFooter span{flex-basis:100%}}
 
 #trackSettings .field{display:grid;grid-template-columns:minmax(140px,.8fr) minmax(0,1fr)}#trackSettings p{margin:6px 0;font-size:11px;color:#a3aec3}
+
+.trimSettings{margin:8px 0}.trimSettings .field{flex:1;min-width:180px}.trimSettings .field input{min-width:70px;width:100%}.trimSettings h3{margin-top:0}#clipPanel .trimSettings p.error{color:#ffc38a}

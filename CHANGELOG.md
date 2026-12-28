@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11 Nightly – non-destructive clip trimming (#2)
+
+- Open Clip details or right-click Trim clip to set a source start/end in seconds with millisecond precision, capture either point from the preview, or reset the full source. Original media paths, hashes and source duration remain unchanged.
+- Trimmed ranges drive effective clip and project duration, repeat playback, chapter sections and the merged timeline; preview seeks into the retained source range and stops or advances at its end.
+- Export applies retained video/audio ranges, retimes overlapping soft-subtitle cues, and preserves the selected language/encoder settings. The untrimmed path remains unchanged. Trimmed export detects the configured FFmpeg’s supported filter-graph file syntax (including the Shipwright-managed 9.1 download and older compatible builds), and currently supports up to 64 clip occurrences including repeats, with a Windows command-length safety check. Scalable trim export for larger projects is a follow-up.
+
 ## 0.1.10 Nightly – compact timeline controls and clearer NVIDIA presets
 
 - Put playback, named loops, elapsed/total time and clip details on one compact timeline toolbar; remove the duplicate total and shorten the chapter legend. Controls wrap when space is limited.

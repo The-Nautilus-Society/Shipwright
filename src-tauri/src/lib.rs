@@ -103,7 +103,7 @@ async fn export_job(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>
     let (job,ffmpeg,ffprobe)=tauri::async_runtime::spawn_blocking(move ||{
         project.validate()?;
         cache.require(project.encoder.selected,&ffmpeg,&ffprobe)?;
-        let job=project::export(&project,Path::new(&directory),&ffprobe)?;
+        let job=project::export(&project,Path::new(&directory),&ffmpeg,&ffprobe)?;
         Ok::<_,String>((job,ffmpeg,ffprobe))
     }).await.map_err(|e|e.to_string())??;
     runner.remember(job.clone(),&ffmpeg,&ffprobe)?;

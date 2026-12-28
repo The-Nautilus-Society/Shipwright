@@ -121,7 +121,7 @@ mod tests{
         assert_eq!(crop,Crop{width:64,height:48,x:0,y:8});
         p.tracks.audio_language="jpn".into();p.tracks.hard_subtitle_language="eng".into();
         p.tracks.subtitle_languages.insert("eng".into(),"fra".into());
-        let job=crate::project::export(&p,tmp.path(),"ffprobe").unwrap();
+        let job=crate::project::export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
         assert!(job.languages.is_empty());
         assert!(!job.args.iter().any(|a|a=="-metadata:s:a:0"||a.starts_with("-metadata:s:s:")));
         assert!(job.args.iter().any(|a|a=="handler_name=Hardcoded subtitles (eng)"));

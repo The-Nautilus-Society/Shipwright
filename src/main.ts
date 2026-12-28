@@ -13,7 +13,7 @@ import { freshEncoder, encoderControls, encoderPresetLabel, type EncoderKind, ty
 type MediaIdentity = {sha256?:string;sha256Size?:number;sha256Modified?:string};
 type Subtitle = {path:string;language:string} & MediaIdentity;
 type Stream = {codecType:string;codecName:string;width?:number;height?:number;rFrameRate?:string;pixFmt?:string};
-type Clip = {path:string;label:string;durationMs:number;repeats:number;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
+type Clip = {path:string;label:string;durationMs:number;trimStartMs?:number;trimEndMs?:number|null;repeats:number;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
 type Crop = {width:number;height:number;x:number;y:number};
 type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>};
 type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings};
@@ -62,23 +62,33 @@ root.innerHTML=`
 <dialog id="updateProgress"><div class="sectionHead"><h2>Installing signed update</h2></div><p id="updateProgressText">Preparing…</p><progress id="updateProgressBar" max="100"></progress><p class="hint">Shipwright will restart after the verified update. Your projects, media, and application data remain in place.</p></dialog>
 <dialog id="unsavedDialog"><h2>Save project changes?</h2><p>Your timeline has unsaved changes.</p><form method="dialog" class="row wrap"><button value="save" class="primary" autofocus>Save</button><button value="discard">Discard</button><button value="cancel">Cancel</button></form></dialog>
 <dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
-<div id="menu" class="menu" hidden><button id="rename">Rename clip</button><button id="clipMenuDetails">Clip details…</button><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="toggleChapter">Toggle chapter</button><button id="omit">Remove clip</button></div>`;
+<div id="menu" class="menu" hidden><button id="rename">Rename clip</button><button id="clipMenuDetails">Clip details…</button><button id="trimClip">Trim clip…</button><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="toggleChapter">Toggle chapter</button><button id="omit">Remove clip</button></div>`;
 const fmt=(ms:number)=>{const s=Math.floor(Math.max(0,ms)/1000);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":")};
 const ffmpeg=()=>$<HTMLInputElement>("ffmpeg").value;
 const ffprobe=()=>$<HTMLInputElement>("ffprobe").value;
 const video=()=>$<HTMLVideoElement>("video");
-function duration(){return project.clips.reduce((sum,c)=>sum+c.durationMs*c.repeats,0)}
-function startOf(i:number){return project.clips.slice(0,i).reduce((sum,c)=>sum+c.durationMs*c.repeats,0)}
+const trimStart=(c:Clip)=>c.trimStartMs??0;
+const trimEnd=(c:Clip)=>c.trimEndMs??c.durationMs;
+const clipDuration=(c:Clip)=>trimEnd(c)-trimStart(c);
+const isTrimmed=(c:Clip)=>trimStart(c)>0||trimEnd(c)<c.durationMs;
+const precise=(ms:number)=>{const rounded=Math.max(0,Math.round(ms));return fmt(rounded)+"."+String(rounded%1000).padStart(3,"0")};
+let timelineHasTrims=false;
+const timelineTime=(ms:number)=>timelineHasTrims?precise(ms):fmt(ms);
+const clipTime=(c:Clip)=>isTrimmed(c)?precise(clipDuration(c)):fmt(c.durationMs);
+function duration(){return project.clips.reduce((sum,c)=>sum+clipDuration(c)*c.repeats,0)}
+function startOf(i:number){return project.clips.slice(0,i).reduce((sum,c)=>sum+clipDuration(c)*c.repeats,0)}
+function localTime(c:Clip,sourceSeconds:number){return Math.max(0,Math.min(clipDuration(c),sourceSeconds*1000-trimStart(c)))}
+function previewPosition(c:Clip,sourceSeconds:number){return startOf(selected)+repetition*clipDuration(c)+localTime(c,sourceSeconds)}
 function status(s:unknown){$("status").textContent=String(s)}
 let projectRevision=0;
 function invalidatePrepared(){if(exported){exported=false;$<HTMLButtonElement>("encode").disabled=true;status("Project or media tools changed. Prepare a new encode.")}}
-function change(){projectRevision++;dirty=true;invalidatePrepared();if(selected>=0&&project.clips[selected]){const c=project.clips[selected];repetition=Math.min(repetition,c.repeats-1);position(startOf(selected)+repetition*c.durationMs+Math.min(c.durationMs,(video().readyState?video().currentTime:pendingSeek)*1000))}render()}
+function change(){projectRevision++;dirty=true;invalidatePrepared();if(selected>=0&&project.clips[selected]){const c=project.clips[selected];repetition=Math.min(repetition,c.repeats-1);position(previewPosition(c,video().readyState?video().currentTime:pendingSeek))}render()}
 function resetPreview(){timelinePlaying=false;scrubbing=false;selected=-1;repetition=0;pendingSeek=0;delete video().dataset.autoPlay;video().pause();video().removeAttribute("src");video().load();$("proxy").hidden=true;$("previewHint").textContent="Select a clip to preview the original file.";position(0);}
-function position(ms:number){const total=duration(),at=Math.max(0,Math.min(total,Math.round(ms))),head=$<HTMLInputElement>("playhead");head.value=String(at);head.setAttribute("aria-valuetext",fmt(at)+" of "+fmt(total));$("position").textContent=fmt(at)}
+function position(ms:number){const total=duration(),at=Math.max(0,Math.min(total,Math.round(ms))),head=$<HTMLInputElement>("playhead");head.value=String(at);head.setAttribute("aria-valuetext",timelineTime(at)+" of "+timelineTime(total));$("position").textContent=timelineTime(at)}
 function renderChapterTrack(){
  const track=$("chapterTrack"),total=duration();track.replaceChildren();
  let start=0;
- for(const clip of project.clips){const length=clip.durationMs*clip.repeats,segment=document.createElement("span");segment.className="chapterSegment"+(clip.chapter?" chapter":"");segment.style.flexGrow=String(length);segment.style.setProperty("--repeat-width",100/clip.repeats+"%");segment.title=clip.label+" · "+fmt(start)+" – "+fmt(start+length)+(clip.chapter?" · chapter":"");track.append(segment);start+=length}
+ for(const clip of project.clips){const length=clipDuration(clip)*clip.repeats,segment=document.createElement("span");segment.className="chapterSegment"+(clip.chapter?" chapter":"");segment.style.flexGrow=String(length);segment.style.setProperty("--repeat-width",100/clip.repeats+"%");segment.title=clip.label+" · "+timelineTime(start)+" – "+timelineTime(start+length)+(clip.chapter?" · chapter":"");track.append(segment);start+=length}
  track.hidden=!total;
 }
 function syncMute(){video().muted=project.previewMuted;const mute=$<HTMLButtonElement>("mutePreview");mute.textContent=project.previewMuted?"Unmute":"Mute";mute.setAttribute("aria-pressed",String(project.previewMuted));mute.setAttribute("aria-label","Mute preview audio")}
@@ -105,22 +115,22 @@ setupSplitter("previewResize","preview","height",160,()=>Math.max(160,window.inn
 function seekTo(ms:number,play:boolean){
  if(!project.clips.length)return;
  const total=duration();
- if(ms>=total){timelinePlaying=false;const i=project.clips.length-1,c=project.clips[i];choose(i,c.repeats-1,c.durationMs/1000);position(total);return}
+ if(ms>=total){timelinePlaying=false;const i=project.clips.length-1,c=project.clips[i];choose(i,c.repeats-1,clipDuration(c)/1000);position(total);return}
  let at=Math.max(0,Math.min(total-1,ms));
  for(let i=0;i<project.clips.length;i++){
-  const c=project.clips[i],len=c.durationMs*c.repeats;
-  if(at<len){const rep=Math.floor(at/c.durationMs),offset=(at%c.durationMs)/1000;choose(i,rep,offset,play);return}at-=len;
+  const c=project.clips[i],one=clipDuration(c),len=one*c.repeats;
+  if(at<len){const rep=Math.floor(at/one),offset=(at%one)/1000;choose(i,rep,offset,play);return}at-=len;
  }
 }
 function choose(i:number,rep=0,offset=0,play=false){
  if(i<0||i>=project.clips.length)return;
  const c=project.clips[i], v=video();
  const same=selected===i&&!!v.src&&v.readyState>0;
- selected=i;repetition=rep;pendingSeek=offset;video().muted=project.previewMuted;
- $("proxy").hidden=true;$("previewHint").textContent=`${c.label} · loop ${rep+1}/${c.repeats}`;
- if(same){v.currentTime=Math.min(offset,v.duration);if(play)void v.play().catch(()=>{});else v.pause();}
+ selected=i;repetition=rep;pendingSeek=trimStart(c)/1000+offset;video().muted=project.previewMuted;
+ $("proxy").hidden=true;$("previewHint").textContent=`${c.label} · loop ${rep+1}/${c.repeats}`+(isTrimmed(c)?` · trim ${precise(trimStart(c))} – ${precise(trimEnd(c))}`:"");
+ if(same){v.currentTime=Math.min(pendingSeek,v.duration);if(play)void v.play().catch(()=>{});else{delete v.dataset.autoPlay;v.pause()}}
  else{if(play)v.dataset.autoPlay="true";else delete v.dataset.autoPlay;v.src=convertFileSrc(c.path);v.load();}
- position(startOf(i)+rep*c.durationMs+offset*1000);render();
+ position(startOf(i)+rep*clipDuration(c)+offset*1000);render();
 }
 function move(from:number,to:number){
  if(from<0||to<0||from===to||from>=project.clips.length||to>=project.clips.length)return;
@@ -183,7 +193,8 @@ function editPosition(index:HTMLButtonElement,i:number){
 }
 function showClipDetails(i=selected){
  if(i<0)return;
- if(i!==selected){timelinePlaying=false;choose(i)}
+ timelinePlaying=false;delete video().dataset.autoPlay;video().pause();
+ if(i!==selected)choose(i);else render();
  const dialog=$<HTMLDialogElement>("clipDialog");if(!dialog.open)dialog.showModal();
 }
 function videoDescription(c:Clip){
@@ -203,23 +214,50 @@ function renderMediaGroups(){
  }
  if(groups.size>1)container.append(text("p","Review mismatches before preparing the final encode."));
 }
+function renderTrimSettings(c:Clip,pane:HTMLElement){
+ const section=document.createElement("section");section.className="tools trimSettings";
+ section.append(text("h3","Trim source range"),text("p",`Source duration ${precise(c.durationMs)} · retained ${precise(clipDuration(c))} per repeat`));
+ function timeField(label:string,value:number){
+  const input=document.createElement("input");input.type="number";input.min="0";input.max=String(c.durationMs/1000);input.step="0.001";input.value=(value/1000).toFixed(3);input.setAttribute("aria-label",label);
+  const row=document.createElement("div");row.className="row wrap";row.append(field(label,input));
+  const capture=button("Use preview position",()=>{const current=(video().readyState?video().currentTime:pendingSeek)*1000;input.value=(Math.max(0,Math.min(c.durationMs,Math.round(current)))/1000).toFixed(3)});
+  capture.setAttribute("aria-label",label+" from preview position");row.append(capture);section.append(row);return input;
+ }
+ const start=timeField("Source start (seconds)",trimStart(c)),end=timeField("Source end (seconds)",trimEnd(c));
+ const message=text("p","Keep only the selected time range. Original file, hash, and subtitles remain intact.");message.setAttribute("role","status");section.append(message);
+ const occurrences=project.clips.reduce((sum,clip)=>sum+clip.repeats,0);
+ const limit=text("p",`Trimmed export currently supports up to 64 clip occurrences including repeats (${occurrences} in this project). Untrimmed projects are unaffected.`);
+ limit.className=occurrences>64?"error":"hint";section.append(limit);
+ function apply(a:number,b:number){
+  if(start.validity.stepMismatch||end.validity.stepMismatch||!Number.isFinite(a)||!Number.isFinite(b)||a<0||b>c.durationMs||a>=b||(b-a<17&&(a!==0||b!==c.durationMs))){
+   message.textContent="Enter start and end in seconds to 0.001 precision, inside the source; keep at least 17 ms for a trimmed clip.";message.classList.add("error");return
+  }
+  if(a===trimStart(c)&&b===trimEnd(c)){message.textContent="Source range already set.";message.classList.remove("error");return}
+  c.trimStartMs=a;c.trimEndMs=b===c.durationMs?null:b;
+  timelinePlaying=false;video().pause();choose(selected,0,0,false);change();
+ }
+ const controls=document.createElement("div");controls.className="row wrap";
+ controls.append(button("Apply trim",()=>apply(Math.round(start.valueAsNumber*1000),Math.round(end.valueAsNumber*1000))),button("Reset trim",()=>{start.value="0";end.value=(c.durationMs/1000).toFixed(3);apply(0,c.durationMs)}));
+ section.append(controls);pane.append(section);
+}
 function render(){
+ timelineHasTrims=project.clips.some(isTrimmed);
  $("projectTitle").textContent=project.name+(dirty?" *":"");
  renderMediaGroups();const visible=visibleClips(),visiblePaths=new Set(visible.map(({c})=>c.path));
  batchSelection=new Set([...batchSelection].filter(p=>visiblePaths.has(p)));if(selectionAnchor&&!visiblePaths.has(selectionAnchor))selectionAnchor=null;
  $("boardCount").textContent=boardFilter.trim()?`${visible.length}/${project.clips.length} clips`:`${project.clips.length} clips`;
  $("selectionCount").textContent=`${batchSelection.size} selected`;
  $<HTMLButtonElement>("applyRepeat").disabled=batchSelection.size===0;$<HTMLButtonElement>("clearSelection").disabled=batchSelection.size===0;$<HTMLButtonElement>("selectVisible").disabled=visible.length===0;
- const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;
- $("totalTime").textContent=fmt(total);const head=$<HTMLInputElement>("playhead");head.max=String(Math.max(total,1));head.disabled=!total;position(Number(head.value));renderChapterTrack();syncMute();
+ const total=duration();$("summary").textContent=`${project.clips.length} clips · ${timelineTime(total)}`;
+ $("totalTime").textContent=timelineTime(total);const head=$<HTMLInputElement>("playhead");head.max=String(Math.max(total,1));head.disabled=!total;position(Number(head.value));renderChapterTrack();syncMute();
  $("playTimeline").textContent=timelinePlaying?"⏸ Pause timeline":"▶ Play timeline";
  const tl=$("timeline"),list=$("list"),scroll=tl.scrollLeft,boardScroll=list.scrollTop;
  observer?.disconnect();tl.replaceChildren();list.replaceChildren();list.classList.toggle("gridView",gridView);$("orderView").textContent=gridView?"List view":"Grid view";
  observer=new IntersectionObserver(entries=>{for(const e of entries){if(e.isIntersecting){const img=e.target as HTMLImageElement;observer?.unobserve(img);const c=project.clips[Number(img.dataset.index)];if(c)thumbnail(c,img)}}},{rootMargin:"120px"});
  project.clips.forEach((c,i)=>{
-  const block=button("",()=>{if(wasMoved())return;timelinePlaying=false;choose(i)});const wasMoved=reorderPointer(block,i,".block");block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(90,Math.min(280,c.durationMs*c.repeats/1000*3))}px`;block.title=`${fmt(c.durationMs*c.repeats)}`;block.dataset.index=String(i);
+  const block=button("",()=>{if(wasMoved())return;timelinePlaying=false;choose(i)});const wasMoved=reorderPointer(block,i,".block");block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(90,Math.min(280,clipDuration(c)*c.repeats/1000*3))}px`;block.title=timelineTime(clipDuration(c)*c.repeats);block.dataset.index=String(i);
   const img=document.createElement("img");img.alt="";img.className="thumb";img.dataset.index=String(i);img.loading="lazy";img.draggable=false;
-  const name=text("span",c.label),info=text("small",`${fmt(c.durationMs)} ×${c.repeats}${c.chapter?" · chapter":""}`);
+  const name=text("span",c.label),info=text("small",`${clipTime(c)} ×${c.repeats}${isTrimmed(c)?" · trimmed":""}${c.chapter?" · chapter":""}`);
   block.append(img,name,info);
   block.oncontextmenu=e=>showClipMenu(e,i);
   tl.append(block);observer?.observe(img);
@@ -230,7 +268,7 @@ function render(){
   row.oncontextmenu=e=>showClipMenu(e,i);
   const thumb=document.createElement("img");thumb.alt="";thumb.className="orderThumb";thumb.draggable=false;thumb.dataset.index=String(i);
   const nameCell=text("span",c.label);nameCell.className="clipName";nameCell.title=c.label+" · Double-click to rename";nameCell.ondblclick=e=>{e.stopPropagation();if(!e.ctrlKey&&!e.shiftKey&&!e.metaKey)renameClip(i)};
-  const label=document.createElement("div");label.className="clipText";label.append(nameCell,text("small",`${fmt(c.durationMs)} ×${c.repeats}${c.chapter?" · chapter":""} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`));
+  const label=document.createElement("div");label.className="clipText";label.append(nameCell,text("small",`${clipTime(c)} ×${c.repeats}${isTrimmed(c)?" · trimmed":""}${c.chapter?" · chapter":""} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`));
   const index=button(String(i+1),()=>editPosition(index,i));index.className="clipIndex";index.title="Move clip to position "+(i+1)+" · click to edit";
   row.append(index,thumb,label);
   if(!gridView){const controls=document.createElement("div");controls.className="row orderControls";const top=button("⇈",()=>move(i,0));top.title="Move to top";top.disabled=i===0;controls.append(top,button("↑",()=>move(i,i-1)),button("↓",()=>move(i,i+1)));row.append(controls)}
@@ -243,6 +281,7 @@ function render(){
  const identity=document.createElement("details");identity.append(text("summary","Media identity"),text("p",c.sha256?"SHA-256: "+c.sha256:"SHA-256 will be calculated on first save."));pane.append(identity);
  const v=c.streams.find(s=>s.codecType==="video");if(v)pane.append(text("small",videoDescription(c)));
  pane.prepend(text("h3",c.label));
+ renderTrimSettings(c,pane);
  const count=document.createElement("input");count.type="number";count.min="1";count.max="100";count.value=String(c.repeats);count.onchange=()=>{c.repeats=Math.min(100,Math.max(1,Math.floor(Number(count.value)||1)));repetition=Math.min(repetition,c.repeats-1);change()};pane.append(field("Repeat count",count));
  const chapter=document.createElement("input");chapter.type="checkbox";chapter.checked=c.chapter;chapter.onchange=()=>{c.chapter=chapter.checked;change()};pane.append(field("Create chapter",chapter));
  c.warnings.forEach(w=>pane.append(text("p",w)));
@@ -431,7 +470,7 @@ $("export").onclick=()=>void run(async()=>{
   const job=await invoke<ExportJob>("export_job",{project:snapshot,directory,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
   if(revision!==projectRevision||key!==mediaKey()){invalidatePrepared();status("A job was prepared using earlier settings. Prepare a new job before starting.");return}
   exported=true;$<HTMLButtonElement>("encode").disabled=false;
-  status(`Prepared ${job.directory}\nEncoder: ${encoderControls[project.encoder.selected].label}\nDuration: ${fmt(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`);
+  status(`Prepared ${job.directory}\nEncoder: ${encoderControls[project.encoder.selected].label}\nDuration: ${timelineTime(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`);
  }finally{b.disabled=false;preparing=false}
 });
 $("encode").onclick=()=>void run(async()=>{if(!exported||activeJob||updating)return;if(!await ask(`Start the HEVC encode with ${encoderControls[project.encoder.selected].label}? FFmpeg may use substantial CPU, GPU and disk resources.`))return;if(!exported||activeJob||updating)return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
@@ -449,6 +488,7 @@ $("unloop").onclick=()=>menuAction(i=>{const c=project.clips[i];c.repeats=Math.m
 $("top").onclick=()=>menuAction(i=>move(i,0));
 $("rename").onclick=()=>menuAction(renameClip);
 $("clipMenuDetails").onclick=()=>menuAction(showClipDetails);
+$("trimClip").onclick=()=>menuAction(i=>{showClipDetails(i);$("clipPanel").querySelector<HTMLInputElement>('.trimSettings input')?.focus()});
 $("toggleChapter").onclick=()=>menuAction(i=>{project.clips[i].chapter=!project.clips[i].chapter;change()});
 $("clipDetails").onclick=()=>showClipDetails();
 $("closeClip").onclick=()=>$<HTMLDialogElement>("clipDialog").close();
@@ -494,10 +534,27 @@ $<HTMLInputElement>("playhead").onchange=e=>{scrubbing=false;seekTo(Number((e.ta
 $<HTMLInputElement>("playhead").onpointercancel=()=>{scrubbing=false;seekTo(Number($<HTMLInputElement>("playhead").value),timelinePlaying)};
 $<HTMLInputElement>("playhead").onkeydown=e=>{const step=({"ArrowRight":1000,"ArrowUp":1000,"ArrowLeft":-1000,"ArrowDown":-1000,"PageUp":10000,"PageDown":-10000} as Record<string,number>)[e.key];if(step!==undefined){e.preventDefault();seekTo(Number($<HTMLInputElement>("playhead").value)+step,timelinePlaying)}};
 video().onloadedmetadata=()=>{const v=video();v.currentTime=Math.min(pendingSeek,v.duration);if(v.dataset.autoPlay){delete v.dataset.autoPlay;void v.play().catch(()=>{})}};
-video().ontimeupdate=()=>{if(!scrubbing&&selected>=0){const c=project.clips[selected];if(c)position(startOf(selected)+repetition*c.durationMs+Math.min(c.durationMs,video().currentTime*1000))}};
-video().onended=()=>{if(scrubbing||!timelinePlaying||selected<0)return;const c=project.clips[selected];if(repetition+1<c.repeats)choose(selected,repetition+1,0,true);else if(selected+1<project.clips.length)choose(selected+1,0,0,true);else{timelinePlaying=false;position(duration());render()}};
+function advancePreview(){
+ if(scrubbing||!timelinePlaying||selected<0)return;const c=project.clips[selected];if(!c)return;
+ if(repetition+1<c.repeats)choose(selected,repetition+1,0,true);
+ else if(selected+1<project.clips.length)choose(selected+1,0,0,true);
+ else{timelinePlaying=false;video().pause();video().currentTime=Math.min(trimEnd(c)/1000,video().duration);position(duration());render()}
+}
+function updatePreviewPosition(){
+ const v=video();if(scrubbing||selected<0||!v.readyState||v.seeking)return;
+ const c=project.clips[selected];if(!c)return;
+ if(timelinePlaying&&v.currentTime*1000>=trimEnd(c)){advancePreview();return}
+ position(previewPosition(c,v.currentTime));
+}
+let previewFrame:number|null=null;
+function stopPreviewFrames(){if(previewFrame!==null){cancelAnimationFrame(previewFrame);previewFrame=null}}
+function previewTick(){previewFrame=null;updatePreviewPosition();if(timelinePlaying&&!video().paused)previewFrame=requestAnimationFrame(previewTick)}
+video().onplay=()=>{stopPreviewFrames();previewFrame=requestAnimationFrame(previewTick)};
+video().onpause=()=>{if(video().paused)stopPreviewFrames()};
+video().ontimeupdate=video().onseeked=updatePreviewPosition;
+video().onended=()=>{if(video().ended)advancePreview()};
 video().onerror=()=>{if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
-$("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=0;video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});
+$("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=Math.max(trimStart(c)/1000,Math.min(trimEnd(c)/1000,pendingSeek));video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});
 void getCurrentWindow().onCloseRequested(async e=>{
  if(saving||importing||downloadingTools||preparing||updating||activeJob||closing){
   e.preventDefault();if(!closing){const message="Finish the current save, import, tool setup or encode before closing.";status(message);importMessage(message,true)}return

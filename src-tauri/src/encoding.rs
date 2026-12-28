@@ -34,7 +34,7 @@ impl Runner {
         *self.child.lock().map_err(|e|e.to_string())?=Some(child);
         *status=JobStatus{state:"running".into(),encoded_ms:0,total_ms:job.duration_ms,directory:job.directory,message:"Encoding; original files are untouched.".into()};
         let shared=self.status.clone();let process=self.child.clone();
-        let ffprobe=ffprobe.to_owned(); let expected_subtitles=job.languages.len(); let output=Path::new(&status.directory).join("output.mp4");
+        let ffprobe=ffprobe.to_owned(); let expected_subtitles=job.languages.len(); let expected_frames=job.expected_frames; let output=Path::new(&status.directory).join("output.mp4");
         std::thread::spawn(move||{
             for line in BufReader::new(stdout).lines().map_while(Result::ok){
                 if let Some(us)=line.strip_prefix("out_time_us=").and_then(|s|s.parse::<u64>().ok()){
@@ -50,9 +50,9 @@ impl Runner {
             }else{false};
             if verify {
                 let measured=crate::project::probe(&output,&ffprobe);
-                let main10=crate::encoders::verify_main10(&output,&ffprobe).is_ok();
+                let main10=crate::encoders::verify_main10_frames(&output,&ffprobe,expected_frames).is_ok();
                 if let Ok(mut s)=shared.lock(){
-                    let valid=main10 && measured.ok().is_some_and(|(duration,streams)|duration.abs_diff(s.total_ms)<=1000.max(s.total_ms/200)
+                    let valid=main10 && measured.ok().is_some_and(|(duration,streams)|duration.abs_diff(s.total_ms)<=if expected_frames.is_some() {100}else{1000.max(s.total_ms/200)}
                         && streams.iter().any(|v|v.codec_type=="video"&&v.codec_name=="hevc"&&v.pix_fmt.as_deref()==Some("yuv420p10le")&&v.r_frame_rate.as_deref()==Some("60/1"))
                         && streams.iter().filter(|v|v.codec_type=="subtitle").count()==expected_subtitles);
                     if valid {s.encoded_ms=s.total_ms;s.state="complete".into();s.message="Output duration, HEVC Main10, 60 fps and subtitle track count verified. Check playback before archiving.".into();}

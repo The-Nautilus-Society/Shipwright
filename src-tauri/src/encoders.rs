@@ -215,6 +215,21 @@ pub fn tool_works(tool: &str) -> bool {
     bounded(command, PROBE_TIMEOUT).is_ok()
 }
 
+// FFmpeg 7+ accepts the modern file-argument syntax. Older installations
+// (notably FFmpeg 6) use the legacy option. Probe actual execution, not a
+// version string or help listing, only when preparing an affected trim job.
+pub fn filter_graph_file_option(ffmpeg:&str)->Result<&'static str>{
+    let dir=tempfile::tempdir().map_err(|e|e.to_string())?;
+    std::fs::write(dir.path().join("probe.ffgraph"),"[0:v:0]null[outv]").map_err(|e|e.to_string())?;
+    let mut reason=String::new();
+    for flag in ["-/filter_complex","-filter_complex_script"] {
+        let mut command=crate::media::command(ffmpeg);
+        command.current_dir(dir.path()).args(["-nostdin","-hide_banner","-v","error","-f","lavfi","-i","color=c=black:s=16x16:r=60:d=0.05",flag,"probe.ffgraph","-map","[outv]","-frames:v","1","-f","null","-"]);
+        match bounded(command,PROBE_TIMEOUT){Ok(_)=>return Ok(flag),Err(e)=>reason=e}
+    }
+    Err(format!("The configured FFmpeg cannot load a trim filter graph: {reason}. Update FFmpeg or select a compatible executable."))
+}
+
 fn collect_capabilities(
     listed: &str, mut initialize: impl FnMut(Encoder) -> Result<()>,
 ) -> Vec<EncoderCapability> {
@@ -259,12 +274,15 @@ fn initialize(encoder: Encoder, ffmpeg: &str, ffprobe: &str) -> Result<()> {
 #[derive(Deserialize)]
 struct ProbeOutput { streams: Vec<VideoProbe> }
 #[derive(Deserialize)]
-struct VideoProbe { codec_name: Option<String>, profile: Option<String>, pix_fmt: Option<String>, r_frame_rate: Option<String> }
+struct VideoProbe { codec_name: Option<String>, profile: Option<String>, pix_fmt: Option<String>, r_frame_rate: Option<String>, nb_frames: Option<String> }
 
 pub fn verify_main10(path: &Path, ffprobe: &str) -> Result<()> {
+    verify_main10_frames(path,ffprobe,None)
+}
+pub fn verify_main10_frames(path: &Path, ffprobe: &str, expected_frames: Option<u64>) -> Result<()> {
     let mut command = crate::media::command(if ffprobe.trim().is_empty() { "ffprobe" } else { ffprobe });
     command.args(["-v", "error", "-select_streams", "v:0",
-                  "-show_entries", "stream=codec_name,profile,pix_fmt,r_frame_rate", "-of", "json"]).arg(path);
+                  "-show_entries", "stream=codec_name,profile,pix_fmt,r_frame_rate,nb_frames", "-of", "json"]).arg(path);
     let output = bounded(command, PROBE_TIMEOUT)?;
     let output: ProbeOutput = serde_json::from_str(&output).map_err(|e| format!("Cannot inspect encoded video: {e}"))?;
     if output.streams.iter().any(|v|
@@ -272,7 +290,8 @@ pub fn verify_main10(path: &Path, ffprobe: &str) -> Result<()> {
         && v.profile.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("main 10"))
         && v.pix_fmt.as_deref() == Some("yuv420p10le")
         && v.r_frame_rate.as_deref() == Some("60/1")
-    ) { Ok(()) } else { Err("Encoder output was not HEVC Main10, 10-bit, 60 fps".into()) }
+        && expected_frames.is_none_or(|n| v.nb_frames.as_deref().and_then(|s|s.parse().ok())==Some(n))
+    ) { Ok(()) } else { Err("Encoder output was not HEVC Main10, 10-bit, 60 fps with the expected frame count".into()) }
 }
 
 #[cfg(test)]
