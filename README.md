@@ -11,7 +11,7 @@ On Windows, extract the signed portable ZIP into a writable folder, then run Shi
 1. In Media tools, point to FFmpeg and FFprobe if they are not on PATH. Both must be installed and include libx265. No media is uploaded.
 2. Import a title folder or its upscaled subfolder. The app prefers a uniquely recognized export folder and flags ambiguous files and unmatched subtitles.
 3. Review clip order, play the timeline, drag blocks, set repeats or named chapters, and choose subtitle languages. Preview directly from the original file; unsupported browsers can prepare a temporary local proxy.
-4. Save a small `.shipwright.json` project. Portable projects and settings are kept in the local data folder by default; export or import JSON anytime. The original media paths are references, not copies.
+4. Save a small `.shipwright.json` project. Portable projects and settings are kept in the local data folder by default; export or import JSON anytime. The original media paths are references, not copies. Saving records each video and subtitle’s SHA-256; unchanged files reuse their stored digest, and missing files with a saved hash retain their identity for future relinking.
 5. Optional: detect consistent black padding across all clips and explicitly apply a crop. If samples disagree, no automatic crop is proposed.
 6. Prepare the encode job in a new output folder. Start it in Shipwright or run the generated PowerShell script / use the JSON FFmpeg arguments independently. The final output is HEVC Main10 60fps MP4, CRF configurable, with soft language-tagged subtitles and chapters. The app reports progress and checks output stream metadata.
 

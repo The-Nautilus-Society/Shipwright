@@ -1,5 +1,9 @@
 # Changelog
 
+## Nightly – stable media identities
+
+- Save SHA-256 references for every source video and attached subtitle, with streamed hashing, progress, cancellation and cached identities for unchanged files. Existing projects gain hashes on the next successful save; previously identified missing files retain their reference for later relinking.
+
 ## Nightly – portable and editing improvements
 
 - Windows portable ZIP and independently signed executable and ZIP; portable webview state, cached thumbnails and projects reside in Shipwright-data.

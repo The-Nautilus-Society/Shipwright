@@ -1,4 +1,5 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getVersion } from "@tauri-apps/api/app";
 import { open, save, ask } from "@tauri-apps/plugin-dialog";
@@ -6,9 +7,10 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import "./style.css";
 
-type Subtitle = {path:string;language:string};
+type MediaIdentity = {sha256?:string;sha256Size?:number;sha256Modified?:string};
+type Subtitle = {path:string;language:string} & MediaIdentity;
 type Stream = {codecType:string;codecName:string;width?:number;height?:number;rFrameRate?:string;pixFmt?:string};
-type Clip = {path:string;label:string;durationMs:number;repeats:number;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]};
+type Clip = {path:string;label:string;durationMs:number;repeats:number;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
 type Crop = {width:number;height:number;x:number;y:number};
 type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null};
 type ExportJob = {directory:string;args:string[];durationMs:number;languages:string[]};
@@ -16,6 +18,7 @@ type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:stri
 type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string};
 const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null});
 let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, drag=-1, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
+let saving=false;
 let observer:IntersectionObserver|null=null;
 const thumbnails=new Map<string,string>();
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
@@ -34,6 +37,7 @@ root.innerHTML=`
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
 <hr><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
 <hr><h2>Updates</h2><p id="version">Development</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></aside></main>
+<dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
 <div id="menu" class="menu" hidden><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="omit">Remove clip</button></div>`;
 const fmt=(ms:number)=>{const s=Math.floor(Math.max(0,ms)/1000);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":")};
 const ffmpeg=()=>$<HTMLInputElement>("ffmpeg").value;
@@ -100,6 +104,7 @@ function render(){
  const pane=$("clipPanel");pane.replaceChildren();const c=project.clips[selected];
  if(!c){pane.textContent="No clip selected.";return}
  pane.append(text("p",c.path));
+ const identity=document.createElement("details");identity.append(text("summary","Media identity"),text("p",c.sha256?"SHA-256: "+c.sha256:"SHA-256 will be calculated on first save."));pane.append(identity);
  const v=c.streams.find(s=>s.codecType==="video");if(v)pane.append(text("small",`${v.width??"?"}×${v.height??"?"} · ${v.codecName} · ${v.rFrameRate??"unknown"} fps · ${v.pixFmt??""}`));
  const label=document.createElement("input");label.value=c.label;label.onchange=()=>{c.label=label.value;change()};pane.append(field("Clip label / chapter name",label));
  const count=document.createElement("input");count.type="number";count.min="1";count.max="100";count.value=String(c.repeats);count.onchange=()=>{c.repeats=Math.min(100,Math.max(1,Math.floor(Number(count.value)||1)));repetition=Math.min(repetition,c.repeats-1);change()};pane.append(field("Repeat count",count));
@@ -117,7 +122,11 @@ function syncFields(){$<HTMLInputElement>("name").value=project.name;$<HTMLInput
 function setCropFields(c:Crop|null){for(const [id,key] of [["cw","width"],["ch","height"],["cx","x"],["cy","y"]] as const)$<HTMLInputElement>(id).value=c?String(c[key]):key==="width"||key==="height"?"":"0"}
 async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  if(!path){const safe=project.name.replace(/[<>:"/\\|?*]/g,"_")||"project";const sep=projectsDir.includes("\\")?"\\":"/";const p=await save({defaultPath:(projectsDir?projectsDir+sep:"")+safe+".shipwright.json",filters:[{name:"Shipwright project",extensions:["json"]}]});if(!p)return false;path=p.endsWith(".shipwright.json")?p:p+".shipwright.json"}
- await invoke("save_project",{path,project});projectPath=path;dirty=false;remember(path);render();status("Project saved: "+path);return true;
+ if(saving)return false;
+ saving=true;const modal=$<HTMLDialogElement>("saveProgress");$<HTMLButtonElement>("cancelSave").disabled=false;$<HTMLProgressElement>("saveFileProgress").value=0;$("saveProgressText").textContent="Preparing…";modal.showModal();
+ try {project=await invoke<Project>("save_project",{path,project});projectPath=path;dirty=false;remember(path);render();status("Project saved with SHA-256 media references: "+path);return true;}
+ finally{saving=false;modal.close();}
+
 }
 async function canDiscard(){return !dirty||await ask("Discard unsaved project changes?")}
 async function load(path:string){if(!await canDiscard())return;const p=await invoke<Project>("load_project",{path});project=p;projectPath=path;dirty=false;resetPreview();thumbnails.clear();syncFields();remember(path);render();status("Project opened.")}
@@ -130,6 +139,15 @@ for(const [fieldId,buttonId] of [["ffprobe","chooseProbe"],["ffmpeg","chooseFfmp
  const f=$<HTMLInputElement>(fieldId);f.value=localStorage.getItem(fieldId)??"";f.onchange=()=>localStorage.setItem(fieldId,f.value);
  $(buttonId).onclick=()=>void run(async()=>{const p=await open();if(typeof p==="string"){f.value=p;localStorage.setItem(fieldId,p);if(fieldId==="ffprobe"&&!ffmpeg()){const target=p.replace(/ffprobe(\.exe)?$/i,"ffmpeg$1");if(target!==p){$<HTMLInputElement>("ffmpeg").value=target;localStorage.setItem("ffmpeg",target)}}}});
 }
+const saveProgress=$<HTMLDialogElement>("saveProgress");
+async function cancelSave(){if(!saving)return;$<HTMLButtonElement>("cancelSave").disabled=true;$("saveProgressText").textContent="Cancelling…";await invoke("cancel_project_save")}
+$("cancelSave").onclick=()=>void run(cancelSave);
+saveProgress.oncancel=e=>{if(saving){e.preventDefault();void run(cancelSave)}};
+void listen<{completed:number;total:number;file:string;bytes:number;length:number}>("project-save-progress",({payload:p})=>{
+ if(!saving)return;
+ $<HTMLProgressElement>("saveFileProgress").value=p.length?Math.round(p.bytes*100/p.length):(p.total&&p.completed===p.total?100:0);
+ $("saveProgressText").textContent=`${p.completed}/${p.total} media files · ${p.file||"Finishing…"}${p.length?` · ${(p.bytes/1048576).toFixed(1)}/${(p.length/1048576).toFixed(1)} MiB`:""}`;
+});
 $("save").onclick=()=>void run(async()=>{await saveProject()});
 $("saveAs").onclick=()=>void run(async()=>{await saveProject(true)});
 $("open").onclick=()=>void run(async()=>{const p=await open({filters:[{name:"Shipwright project",extensions:["json"]}]});if(typeof p==="string")await load(p)});
@@ -158,7 +176,7 @@ video().ontimeupdate=()=>{if(selected>=0){const c=project.clips[selected];if(c)p
 video().onended=()=>{if(!timelinePlaying||selected<0)return;const c=project.clips[selected];if(repetition+1<c.repeats)choose(selected,repetition+1,0,true);else if(selected+1<project.clips.length)choose(selected+1,0,0,true);else{timelinePlaying=false;position(duration());render()}};
 video().onerror=()=>{if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
 $("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=0;video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});
-void getCurrentWindow().onCloseRequested(async e=>{if(activeJob){e.preventDefault();status("An encode is running. Cancel it or let it finish before closing.");return}if(dirty){e.preventDefault();if(await ask("Discard unsaved project changes?")){dirty=false;await getCurrentWindow().close()}}});
+void getCurrentWindow().onCloseRequested(async e=>{if(saving){e.preventDefault();return}if(activeJob){e.preventDefault();status("An encode is running. Cancel it or let it finish before closing.");return}if(dirty){e.preventDefault();if(await ask("Discard unsaved project changes?")){dirty=false;await getCurrentWindow().close()}}});
 void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");$("version").textContent=`${version} · ${channel}${portable?" · portable":""}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
 $("check").onclick=()=>void run(async()=>{try{update=await check();$("changes").textContent=update?`Version ${update.version}\n${update.body??""}`:"Up to date.";$("install").hidden=!update||portable;if(update&&portable)$("changes").textContent+="\nDownload the signed portable ZIP from the release page."}catch(e){$("changes").textContent=`Update check unavailable. Private GitHub releases require authorized distribution.\n${e}`}});
 $("install").onclick=()=>void run(async()=>{if(!update||portable||activeJob)return;if(dirty&&!await saveProject())return;if(!await ask(`Install signed version ${update.version} and restart?`))return;await update.downloadAndInstall(e=>{if(e.event==="Started")status("Downloading update…");if(e.event==="Finished")status("Verified download; installing…")});await relaunch()});

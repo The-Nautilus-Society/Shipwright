@@ -14,12 +14,13 @@ pub struct Stream {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
-pub struct Subtitle { pub path: String, pub language: String }
+pub struct Subtitle { pub path: String, pub language: String, #[serde(flatten)] pub identity:crate::identity::MediaIdentity }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct Clip {
     pub path: String, pub label: String, pub duration_ms: u64, pub repeats: u32,
     pub chapter: bool, pub streams: Vec<Stream>, pub subtitles: Vec<Subtitle>,
+    #[serde(flatten)] pub identity:crate::identity::MediaIdentity,
     #[serde(default)] pub warnings: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +88,7 @@ fn unique_subtitles(path: &Path, subs: &[PathBuf]) -> (Vec<Subtitle>, Vec<String
         let choices=if local.is_empty(){choices}else{local};
         let first=choices[0];
         let duplicate=choices.len()>1 && fs::read(first).ok().is_some_and(|bytes|choices.iter().skip(1).all(|p|fs::read(p).ok().as_ref()==Some(&bytes)));
-        if choices.len()==1 || duplicate { result.push(Subtitle { path: first.to_string_lossy().into_owned(), language }); }
+        if choices.len()==1 || duplicate { result.push(Subtitle { path: first.to_string_lossy().into_owned(), language,identity:Default::default() }); }
         else { warnings.push(format!("Multiple {} subtitle files; assign the desired one explicitly.", language)); }
     }
     (result, warnings)
@@ -169,7 +170,7 @@ pub fn import_dir(dir:&Path,ffprobe:&str)->Result<ImportReport>{
         let (duration_ms,streams)=probe(p,ffprobe)?;
         let (subtitles,warnings)=unique_subtitles(p,&subs);
         for sub in &subtitles {matched.insert((stem.clone(),sub.language.clone()));}
-        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(p),duration_ms,repeats:1,chapter:true,streams,subtitles,warnings});
+        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(p),duration_ms,repeats:1,chapter:true,streams,subtitles,warnings,identity:Default::default()});
     }
     if clips.is_empty(){return Err("No video clips in the selected folder.".into())}
     let unmatched_subtitles=subs.iter().filter(|p|!matched.contains(&subtitle_key(p))).map(|p|p.to_string_lossy().into_owned()).collect();

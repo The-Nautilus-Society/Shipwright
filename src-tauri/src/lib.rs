@@ -1,9 +1,10 @@
 mod project;
 mod media;
 mod encoding;
+mod identity;
 use project::{Project, ExportJob};
 use std::{fs, path::Path};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use media::MediaState;
 
 fn approve(app: &AppHandle, path: &Path) -> Result<(), String> {
@@ -16,16 +17,24 @@ async fn import_clips(app: AppHandle, path: String, ffprobe: String) -> Result<p
     Ok(report)
 }
 #[tauri::command]
-fn save_project(path: String, project: Project) -> Result<(), String> {
+async fn save_project(app:AppHandle,state:State<'_,identity::SaveState>,path:String,mut project:Project)->Result<Project,String>{
     project.validate()?;
-    let p = Path::new(&path);
-    if !path.ends_with(".shipwright.json") { return Err("Choose a .shipwright.json project file".into()); }
-    let dir = p.parent().ok_or("Missing destination directory")?;
-    let temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    fs::write(temp.path(), serde_json::to_vec_pretty(&project).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    temp.persist(p).map_err(|e| e.to_string())?;
-    Ok(())
+    if !path.ends_with(".shipwright.json"){return Err("Choose a .shipwright.json project file".into())}
+    let (cancel,guard)=state.begin()?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=guard;
+        identity::fill(&mut project,&cancel,|progress|{let _=app.emit("project-save-progress",progress);})?;
+        let p=Path::new(&path);
+        let dir=p.parent().ok_or("Missing destination directory")?;
+        let temp=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+        fs::write(temp.path(),serde_json::to_vec_pretty(&project).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err("Project save cancelled".into())}
+        temp.persist(p).map_err(|e|e.to_string())?;
+        Ok(project)
+    }).await.map_err(|e|e.to_string())?
 }
+#[tauri::command]
+fn cancel_project_save(state:State<'_,identity::SaveState>){state.cancel()}
 #[tauri::command]
 fn load_project(app: AppHandle, path: String) -> Result<Project, String> {
     let p: Project = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -74,7 +83,7 @@ fn release_channel() -> &'static str { option_env!("SHIPWRIGHT_CHANNEL").unwrap_
 fn signing_enabled() -> bool { option_env!("SHIPWRIGHT_SIGNED") == Some("1") }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default().manage(encoding::Runner::default())
+    tauri::Builder::default().manage(encoding::Runner::default()).manage(identity::SaveState::default())
         .plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app|{
@@ -86,6 +95,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![import_clips, save_project, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![import_clips, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }
