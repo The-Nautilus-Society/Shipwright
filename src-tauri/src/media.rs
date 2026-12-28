@@ -117,7 +117,7 @@ mod tests{
         assert!(fs::metadata(&thumb).unwrap().len()>0);
         assert_eq!(thumbnail(&source,2000,&cache,"not-an-ffmpeg-binary").unwrap(),thumb);
         let clips=crate::project::import_dir(tmp.path(),"ffprobe").unwrap().clips;
-        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),denoise:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
         let crop=detect(&p,"ffmpeg").unwrap().crop.unwrap();
         assert_eq!(crop,Crop{width:64,height:48,x:0,y:8});
         p.tracks.audio_language="jpn".into();p.tracks.hard_subtitle_language="eng".into();

@@ -165,7 +165,7 @@ impl EncoderCache {
 
 /// Redirect output into temporary files: no pipe-fill deadlock, and no
 /// unbounded memory buffering. A synthetic command that hangs is killed/reaped.
-fn bounded(mut command: Command, timeout: Duration) -> Result<String> {
+pub(crate) fn bounded(mut command: Command, timeout: Duration) -> Result<String> {
     let mut stdout = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut stderr = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut child = command.stdin(Stdio::null())
@@ -286,7 +286,7 @@ pub fn verify_main10_frames(path: &Path, ffprobe: &str, expected_frames: Option<
 }
 pub fn verify_main10_rate(path: &Path, ffprobe: &str, rate: FrameRate, expected_frames: Option<u64>) -> Result<()> {
     let mut command = crate::media::command(if ffprobe.trim().is_empty() { "ffprobe" } else { ffprobe });
-    command.args(["-v", "error", "-select_streams", "v:0",
+    command.args(["-v", "error", "-select_streams", "V:0",
                   "-show_entries", "stream=codec_name,profile,pix_fmt,r_frame_rate,nb_frames", "-of", "json"]).arg(path);
     let output = bounded(command, PROBE_TIMEOUT)?;
     let output: ProbeOutput = serde_json::from_str(&output).map_err(|e| format!("Cannot inspect encoded video: {e}"))?;

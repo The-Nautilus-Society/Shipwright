@@ -85,7 +85,7 @@ impl Runner {
         *self.child.lock().map_err(|e|e.to_string())?=Some(child);
         *status=JobStatus{state:"running".into(),total_ms:job.duration_ms,directory:job.directory,message:"Encoding; original files are untouched.".into(),started:Some(started),..JobStatus::default()};
         let shared=self.status.clone();let process=self.child.clone();
-        let ffprobe=ffprobe.to_owned(); let expected_subtitles=job.languages.len(); let expected_frames=job.expected_frames; let rate=job.output_fps; let output=Path::new(&status.directory).join("output.mp4");
+        let ffprobe=ffprobe.to_owned(); let expected_subtitles=job.languages.len(); let expected_frames=job.expected_frames; let expected_dimensions=job.expected_dimensions; let expected_cover=job.expected_cover; let rate=job.output_fps; let output=Path::new(&status.directory).join("output.mp4");
         std::thread::spawn(move||{
             let mut progress=Progress::default();
             for line in BufReader::new(stdout).lines().map_while(Result::ok){
@@ -107,8 +107,11 @@ impl Runner {
                 if let Ok(mut s)=shared.lock(){
                     let (fps_num,fps_den)=rate.ratio();let frame_ms=(1000*fps_den).div_ceil(fps_num);
                     let valid=main10 && measured.ok().is_some_and(|(duration,streams)|duration.abs_diff(s.total_ms)<=if expected_frames.is_some() {100.max(frame_ms)}else{1000.max(s.total_ms/200)}
-                        && streams.iter().any(|v|v.codec_type=="video"&&v.codec_name=="hevc"&&v.pix_fmt.as_deref()==Some("yuv420p10le")&&v.r_frame_rate.as_deref().and_then(|s|crate::project::FrameRate::parse(s).ok())==Some(rate))
-                        && streams.iter().filter(|v|v.codec_type=="subtitle").count()==expected_subtitles);
+                        && streams.iter().filter(|v|v.codec_type=="video"&&!v.attached_pic).count()==1
+                        && streams.iter().any(|v|v.codec_type=="video"&&!v.attached_pic&&(v.width,v.height)==(Some(expected_dimensions.0),Some(expected_dimensions.1))&&v.codec_name=="hevc"&&v.pix_fmt.as_deref()==Some("yuv420p10le")&&v.r_frame_rate.as_deref().and_then(|s|crate::project::FrameRate::parse(s).ok())==Some(rate))
+                        && streams.iter().filter(|v|v.codec_type=="subtitle").count()==expected_subtitles
+                        && streams.iter().filter(|v|v.attached_pic).count()==usize::from(expected_cover.is_some())
+                        && expected_cover.as_ref().is_none_or(|cover|streams.iter().any(|v|v.attached_pic&&v.codec_name==cover.codec_name&&v.width==Some(cover.width)&&v.height==Some(cover.height))));
                     s.finish(&output);
                     if valid {s.encoded_ms=s.total_ms;s.state="complete".into();s.message=format!("Output duration, HEVC Main10, {} fps and subtitle track count verified. Check playback before archiving.",rate.label());}
                     else{s.state="failed".into();s.message="FFmpeg finished but output metadata did not match the requested timeline. Output kept for review; originals untouched.".into();}

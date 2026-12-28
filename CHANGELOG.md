@@ -8,6 +8,8 @@
 - Preview subtitles scale with the displayed video rectangle, including fullscreen and letterbox bars.
 - Detect numbered camera-angle filename groups without a separator before loop (including letter suffixes).
 - Subtitles may continue across natural clip boundaries; retain timing in preview, sample and final export. Intentional trims and the final timeline end still clip cues, and simultaneous cues retain both texts.
+- Optional JPEG/PNG cover art is embedded as an MP4 attachment and saved with the project and its SHA-256. The video timeline is unchanged.
+- Optional off/light/medium denoising; compare changes to fine detail and projected filesize with sample encodes, including a same-rate, same-geometry decoded midpoint difference overlay.
 
 ## 0.1.13 Nightly – live encode estimates and styled subtitle burn-in
 

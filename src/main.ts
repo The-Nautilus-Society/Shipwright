@@ -12,12 +12,13 @@ import { findLoopGroups, repeatLoopGroups, resetLoops } from "./loopGroups";
 import { freshEncoder, encoderControls, encoderPresetLabel, type EncoderKind, type EncoderSettings, type EncoderCapability } from "./encoders";
 
 type MediaIdentity = {sha256?:string;sha256Size?:number;sha256Modified?:string};
+type CoverArt={path:string}&MediaIdentity;
 type Subtitle = {path:string;language:string} & MediaIdentity;
 type Stream = {codecType:string;codecName:string;width?:number;height?:number;rFrameRate?:string;pixFmt?:string};
 type Clip = {path:string;label:string;durationMs:number;trimStartMs?:number;trimEndMs?:number|null;repeats:number;groupRepeatCopy?:boolean;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
 type Crop = {width:number;height:number;x:number;y:number};
 type SubtitleBurnIn={language:string;fontFamily:string;fontSize:number;color:string};
-type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>;burnIn:SubtitleBurnIn};
+type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>;burnIn:SubtitleBurnIn;coverArt:CoverArt|null};
 const outputRates={"24000/1001":"23.976 (24000/1001)","24/1":"24","25/1":"25","30000/1001":"29.97 (30000/1001)","30/1":"30","50/1":"50","60000/1001":"59.94 (60000/1001)","60/1":"60","120/1":"120"} as const;
 type OutputFps=string;
 function normalizedRate(value:string|undefined):string|null{
@@ -36,14 +37,15 @@ function resolvedRate(p:Project):{rate:string|null;reason:string}{
  if(rates.some(r=>r!==rates[0]))return {rate:null,reason:"Sources have different nominal frame rates. Choose an explicit rate."};
  return {rate:rates[0],reason:""};
 }
-type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings;outputFps:OutputFps};
+type Denoise="off"|"light"|"medium";
+type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings;outputFps:OutputFps;denoise:Denoise};
 type ExportJob = {directory:string;args:string[];durationMs:number;languages:string[];outputFps:OutputFps};
 type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:string[];errors:string[]};
 type ToolStatus = {ffmpeg:string;ffprobe:string;ffmpegOk:boolean;ffprobeOk:boolean;canDownload:boolean};
 type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string;elapsedMs:number;etaMs:number|null;outputBytes:number|null;projectedBytes:number|null};
 const freshBurnIn=():SubtitleBurnIn=>({language:"",fontFamily:"Arial",fontSize:20,color:"#ffffff"});
-const freshTracks=():TrackMetadata=>({videoLanguage:"",audioLanguage:"",videoTitle:"",hardSubtitleLanguage:"",subtitleLanguages:{},burnIn:freshBurnIn()});
-const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null,previewMuted:true,tracks:freshTracks(),encoder:freshEncoder(),outputFps:"original"});
+const freshTracks=():TrackMetadata=>({videoLanguage:"",audioLanguage:"",videoTitle:"",hardSubtitleLanguage:"",subtitleLanguages:{},burnIn:freshBurnIn(),coverArt:null});
+const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null,previewMuted:true,tracks:freshTracks(),encoder:freshEncoder(),outputFps:"original",denoise:"off"});
 let savedProjects:string[]=[];
 let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
 let scrubbing=false;
@@ -74,10 +76,11 @@ root.innerHTML=`
 <section class="jobPanel"><div class="sectionHead"><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
 </section></section><div id="boardResize" class="splitter vertical" role="separator" tabindex="0" aria-label="Resize clip order width" aria-orientation="vertical" aria-controls="board"></div><aside class="board" id="board"><div class="sectionHead"><div><h2>Clip order</h2><small id="boardCount">0 clips</small></div><button id="orderView">Grid view</button></div><div class="boardFilter"><input id="clipFilter" type="search" placeholder="Filter filename… (Ctrl+F)" aria-label="Filter clips by filename"/><button id="selectVisible">Select visible</button><button id="clearSelection">Clear</button></div><div class="row wrap bulkControls"><span id="selectionCount">0 selected</span><label>Repeats <input id="bulkRepeat" type="number" min="1" max="100" value="2" aria-label="Bulk repeat count"/></label><button id="applyRepeat" disabled>Apply</button><button id="removeSelected" title="Remove selected timeline entries, never source files" disabled>Remove selected</button></div><p class="hint compactHint">Drag or edit a number to reorder · Double-click names to rename · Ctrl/Shift-click to select.</p><div id="list" class="list"></div></aside></main>
 <dialog id="clipDialog"><div class="sectionHead"><h2>Clip details</h2><button id="closeClip">Close</button></div><div id="clipPanel">No clip selected.</div></dialog>
-<dialog id="encodeDialog"><div class="sectionHead"><h2>Encode settings</h2><button id="closeEncode">Close</button></div><label class="field">HEVC encoder<select id="encoderKind"><option>Checking encoders…</option></select></label><p id="encoderStatus" class="hint" role="status">Testing available encoders with a short synthetic video…</p><button id="retryEncoders">Recheck encoders</button><label class="field"><span id="qualityLabel">Quality (CRF)</span><input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"></select></label><p class="hint">Lower quality numbers generally preserve more detail. CRF, CQ, CQP and ICQ are different quality scales.</p><label class="field">Output frame rate<select id="outputFps"></select></label><p id="outputFpsHint" class="hint"></p><p class="hint">Output is constant frame rate. Keep original preserves the shared nominal source rate, not exact variable frame timing. Frames may be dropped or duplicated; no interpolation.</p><p class="hint">HEVC Main10 · source dimensions · AAC · MP4 · one final encode</p>
+<dialog id="encodeDialog"><div class="sectionHead"><h2>Encode settings</h2><button id="closeEncode">Close</button></div><label class="field">HEVC encoder<select id="encoderKind"><option>Checking encoders…</option></select></label><p id="encoderStatus" class="hint" role="status">Testing available encoders with a short synthetic video…</p><button id="retryEncoders">Recheck encoders</button><label class="field"><span id="qualityLabel">Quality (CRF)</span><input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"></select></label><p class="hint">Lower quality numbers generally preserve more detail. CRF, CQ, CQP and ICQ are different quality scales.</p><label class="field">Output frame rate<select id="outputFps"></select></label><p id="outputFpsHint" class="hint"></p><p class="hint">Output is constant frame rate. Keep original preserves the shared nominal source rate, not exact variable frame timing. Frames may be dropped or duplicated; no interpolation.</p><label class="field">Denoise<select id="denoise"><option value="off">Off (preserve source detail)</option><option value="light">Light</option><option value="medium">Medium</option></select></label><p class="hint">Optional noise reduction before encoding may reduce compression artifacts and filesize, but can soften fine detail. Compare sample encodes to decide. Original preview is unchanged.</p><p class="hint">HEVC Main10 · source dimensions · AAC · MP4 · one final encode</p>
 <section class="tools"><h2>Export track metadata</h2><p class="hint">Use three-letter ISO-639 language codes. Blank preserves the source language. Hardcoded subtitles describe the video track without creating a separate subtitle track.</p><div id="trackSettings"></div><datalist id="trackLanguages"><option value="und">Undetermined</option><option value="eng">English</option><option value="jpn">Japanese</option><option value="zho">Chinese</option><option value="fra">French</option><option value="deu">German</option><option value="spa">Spanish</option><option value="nor">Norwegian</option><option value="kor">Korean</option><option value="rus">Russian</option></datalist></section>
+<section class="tools" id="coverArt"><h2>MP4 cover art (optional)</h2><div class="row wrap"><button id="chooseCoverArt">Choose JPEG or PNG…</button><button id="clearCoverArt" hidden>Clear cover</button></div><img id="coverArtPreview" alt="Selected cover art" hidden><p id="coverArtStatus" class="hint" role="status">No cover art. The selected image is attached as MP4 artwork, not added to the timeline.</p></section>
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
-<details class="tools" id="sampleComparison"><summary>Compare short sample encodes</summary><p class="hint">Test the same interval with different encoder, quality, preset or output frame-rate settings. Other settings and the source interval stay fixed until you clear the comparison. Temporary outputs are removed when Shipwright closes.</p><div class="row wrap"><label class="field">Sample from <select id="sampleSource"><option value="clip">Selected clip (from its retained start)</option><option value="timeline">Merged timeline (from playhead)</option></select></label><label class="field">Duration <select id="sampleLength"><option value="5000">5 sec</option><option value="10000">10 sec</option><option value="30000">30 sec</option><option value="60000">60 sec</option></select></label></div><div class="row wrap"><button id="startSample" class="primary">Encode sample with current settings</button><button id="cancelSample" hidden>Cancel sample</button><button id="clearSamples">Clear comparison</button></div><p id="sampleInterval" class="hint"></p><progress id="sampleProgress" max="100" value="0" hidden></progress><p id="sampleStatus" class="hint" role="status"></p><div id="samplePlayback" class="row wrap" hidden><button id="playSamples">Play samples together</button><button id="pauseSamples">Pause all</button><label class="field grow">Seek all <input id="sampleSeek" type="range" min="0" max="1" value="0" step="1" aria-label="Shared sample seek position"/></label></div><div id="sampleResults" class="sampleResults"></div></details>
+<details class="tools" id="sampleComparison"><summary>Compare short sample encodes</summary><p class="hint">Test the same interval with different encoder, quality, preset, output frame-rate or denoise settings. Other settings and the source interval stay fixed until you clear the comparison. Temporary outputs are removed when Shipwright closes.</p><div class="row wrap"><label class="field">Sample from <select id="sampleSource"><option value="clip">Selected clip (from its retained start)</option><option value="timeline">Merged timeline (from playhead)</option></select></label><label class="field">Duration <select id="sampleLength"><option value="5000">5 sec</option><option value="10000">10 sec</option><option value="30000">30 sec</option><option value="60000">60 sec</option></select></label></div><div class="row wrap"><button id="startSample" class="primary">Encode sample with current settings</button><button id="cancelSample" hidden>Cancel sample</button><button id="clearSamples">Clear comparison</button></div><p id="sampleInterval" class="hint"></p><progress id="sampleProgress" max="100" value="0" hidden></progress><p id="sampleStatus" class="hint" role="status"></p><div id="samplePlayback" class="row wrap" hidden><button id="playSamples">Play samples together</button><button id="pauseSamples">Pause all</button><label class="field grow">Seek all <input id="sampleSeek" type="range" min="0" max="1" value="0" step="1" aria-label="Shared sample seek position"/></label></div><div id="sampleResults" class="sampleResults"></div><section id="sampleDifference" class="tools" hidden><h3>Midpoint difference</h3><div class="row wrap"><label class="field">A <select id="differenceA" aria-label="Difference image A"></select></label><label class="field">B <select id="differenceB" aria-label="Difference image B"></select></label><button id="showDifference">Show difference</button></div><p class="hint">Absolute display-color difference between decoded sample midpoint images; equal display colors are black, differences are brighter. This is not a quality score. Same interval, frame rate and dimensions required.</p><p id="differenceStatus" class="hint" role="status"></p><div id="differenceView" class="differenceView"></div></section></details>
 </dialog>
 <dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables. Paths starting with ./ are relative to Shipwright-data (or the app data folder).</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section><section class="tools"><h2>Updates</h2><p id="version">Development</p><p class="hint">GPL-3.0-only · Copyright (C) 2026 CuddleBear</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></section></dialog>
 <dialog id="changelogDialog"><div class="sectionHead"><h2>What's new</h2><button id="closeChangelog">Close</button></div><div class="row wrap changelogMeta"><span id="installedVersion">Installed: …</span><span id="updateOffer" class="hint">Checking…</span><button id="changelogCheck">Check now</button><button id="changelogInstall" class="primary" hidden>Install &amp; restart</button><label class="onlyNew"><input id="onlyNew" type="checkbox"/> Installed + newer</label></div><p id="historyStatus" class="hint"></p><div id="changelogList"></div><button id="olderReleases" hidden>Older releases</button></dialog>
@@ -384,7 +387,7 @@ function refreshRecent(){
 }
 async function refreshSavedProjects(){savedProjects=await invoke<string[]>("list_projects");refreshRecent()}
 function remember(path:string){localStorage.setItem("recent",JSON.stringify([path,...recent().filter(p=>p!==path)].slice(0,15)));refreshRecent();}
-function syncFields(){project.encoder??=freshEncoder();project.outputFps??="60/1";project.tracks={...freshTracks(),...project.tracks,burnIn:{...freshBurnIn(),...project.tracks?.burnIn}};project.previewMuted=project.previewMuted!==false;syncMute();$<HTMLInputElement>("name").value=project.name;renderEncoderSettings();setCropFields(project.crop);if(encoderKey!==mediaKey())void refreshEncoders();}
+function syncFields(){project.encoder??=freshEncoder();project.outputFps??="60/1";project.denoise??="off";project.tracks={...freshTracks(),...project.tracks,burnIn:{...freshBurnIn(),...project.tracks?.burnIn}};project.previewMuted=project.previewMuted!==false;syncMute();$<HTMLInputElement>("name").value=project.name;renderEncoderSettings();renderCoverArt();setCropFields(project.crop);if(encoderKey!==mediaKey())void refreshEncoders();}
 function setCropFields(c:Crop|null){for(const [id,key] of [["cw","width"],["ch","height"],["cx","x"],["cy","y"]] as const)$<HTMLInputElement>(id).value=c?String(c[key]):key==="width"||key==="height"?"":"0"}
 async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  if(!path){const safe=project.name.replace(/[<>:"/\\|?*]/g,"_")||"project";const sep=projectsDir.includes("\\")?"\\":"/";const p=await save({defaultPath:(projectsDir?projectsDir+sep:"")+safe+".shipwright.json",filters:[{name:"Shipwright project",extensions:["json"]}]});if(!p)return false;path=p.endsWith(".shipwright.json")?p:p+".shipwright.json"}
@@ -408,6 +411,7 @@ let encoderKey="", encoderResults:EncoderCapability[]|null=null, encoderProbeErr
 let encoderPending:{key:string;promise:Promise<EncoderCapability[]>}|null=null;
 const mediaKey=()=>JSON.stringify([ffmpeg(),ffprobe(),resolvedRate(project).rate,resolvedRate(project).reason]);
 function renderEncoderSettings(){
+ $<HTMLSelectElement>("denoise").value=project.denoise;
  const resolved=resolvedRate(project),rate=$<HTMLSelectElement>("outputFps");
  rate.replaceChildren(new Option("Keep original frame rate","original"),...Object.entries(outputRates).map(([value,label])=>new Option(label+" fps",value)));
  if(project.outputFps!=="original"&&!Object.hasOwn(outputRates,project.outputFps))rate.append(new Option(fpsLabel(project.outputFps)+" fps (saved)",project.outputFps));
@@ -601,10 +605,42 @@ function encodeSize(bytes:number|null){
  const units=["B","KiB","MiB","GiB","TiB"],unit=Math.min(units.length-1,Math.floor(Math.log(Math.max(1,bytes))/Math.log(1024)));
  return `${(bytes/1024**unit).toFixed(unit?1:0)} ${units[unit]}`;
 }
-type SampleJob={directory:string;startMs:number;durationMs:number;fullDurationMs:number;sourceBytes:number};
+type SampleJob={directory:string;startMs:number;durationMs:number;fullDurationMs:number;sourceBytes:number;coverBytes:number};
 type SampleMedia={video:string;frame:string|null;durationMs:number};
 let sampleSession:{project:Project;startMs:number;lengthMs:number;selectedClip:number|null;tools:string;name:string}|null=null;
 let sampleBusy=false;
+const differenceSamples:{job:SampleJob;frame:string;label:string;fps:string|null}[]=[];
+let differenceRevision=0;
+function resetDifference(){
+ differenceRevision++;$("differenceView").replaceChildren();$("differenceStatus").textContent="";
+}
+function refreshDifferences(){
+ const a=$<HTMLSelectElement>("differenceA"),b=$<HTMLSelectElement>("differenceB");
+ const oldA=a.value,oldB=b.value;
+ for(const el of [a,b])el.replaceChildren(...differenceSamples.map((s,i)=>new Option(s.label,String(i))));
+ a.value=oldA||"0";b.value=oldB&&oldB!==a.value?oldB:String(Math.min(1,differenceSamples.length-1));
+ $("sampleDifference").hidden=differenceSamples.length<2;
+ resetDifference();
+}
+$("differenceA").onchange=$("differenceB").onchange=resetDifference;
+$("showDifference").onclick=()=>void (async()=>{
+ resetDifference();const revision=differenceRevision;
+ const a=differenceSamples[Number($<HTMLSelectElement>("differenceA").value)],b=differenceSamples[Number($<HTMLSelectElement>("differenceB").value)];
+ if(!a||!b||a===b){$("differenceStatus").textContent="Choose two different samples.";return}
+ if(!a.fps||a.fps!==b.fps){$("differenceStatus").textContent="Different nominal frame rates may not align at the midpoint. Select samples with the same output frame rate.";return}
+ if(a.job.startMs!==b.job.startMs||a.job.durationMs!==b.job.durationMs){$("differenceStatus").textContent="Select samples of the same timeline interval.";return}
+ $("differenceStatus").textContent="Loading decoded midpoint images…";
+ try{
+  const first=new Image(),second=new Image();
+  first.alt="Sample A decoded midpoint";second.alt="Sample B difference layer";
+  first.src=convertFileSrc(a.frame);second.src=convertFileSrc(b.frame);
+  await Promise.all([first.decode(),second.decode()]);
+  if(revision!==differenceRevision)return;
+  if(first.naturalWidth!==second.naturalWidth||first.naturalHeight!==second.naturalHeight)throw Error("Different frame geometry. Select samples with the same image dimensions.");
+  $("differenceView").replaceChildren(first,second);
+  $("differenceStatus").textContent=`A: ${a.label} · B: ${b.label} · ${first.naturalWidth}×${first.naturalHeight} · nominal midpoint ${precise(a.job.startMs+a.job.durationMs/2)}`;
+ }catch(e){if(revision===differenceRevision)$("differenceStatus").textContent=String(e)}
+})();
 function syncSampleControls(){
  const locked=sampleSession!==null;
  $<HTMLSelectElement>("sampleSource").disabled=locked;
@@ -616,7 +652,7 @@ function sampleConfigLabel(p:Project){
  const kind=p.encoder.selected;
  const quality=kind==="cpu"?p.crf:p.encoder[kind].quality;
  const preset=kind==="cpu"?p.preset:p.encoder[kind].preset,rate=resolvedRate(p).rate;
- return encoderControls[kind].label+" · "+encoderControls[kind].quality+" "+quality+" · "+encoderPresetLabel(kind,preset)+" · "+(rate?fpsLabel(rate)+" fps":"unresolved fps");
+ return encoderControls[kind].label+" · "+encoderControls[kind].quality+" "+quality+" · "+encoderPresetLabel(kind,preset)+" · "+(rate?fpsLabel(rate)+" fps":"unresolved fps")+" · Denoise "+(p.denoise??"off");
 }
 const samplePlayers=()=>Array.from($("sampleResults").querySelectorAll<HTMLVideoElement>("video")).filter(v=>!v.hidden&&v.readyState>0&&!v.error);
 $("playSamples").onclick=()=>void run(async()=>{
@@ -627,17 +663,18 @@ $("playSamples").onclick=()=>void run(async()=>{
 });
 $("pauseSamples").onclick=()=>samplePlayers().forEach(v=>v.pause());
 $<HTMLInputElement>("sampleSeek").oninput=e=>{const at=Number((e.target as HTMLInputElement).value)/1000;for(const v of samplePlayers())v.currentTime=Math.min(at,v.duration)};
-function addSampleCard(job:SampleJob,s:JobStatus,media:SampleMedia,label:string){
+function addSampleCard(job:SampleJob,s:JobStatus,media:SampleMedia,label:string,fps:string|null){
  const card=document.createElement("article");card.className="sampleCard";
  const heading=document.createElement("strong");heading.textContent=label;card.append(heading);
  const player=document.createElement("video");player.controls=true;player.muted=true;player.preload="metadata";player.src=convertFileSrc(media.video);card.append(player);
  player.ontimeupdate=()=>{if(samplePlayers()[0]===player&&!player.paused)$<HTMLInputElement>("sampleSeek").value=String(Math.round(player.currentTime*1000))};
  if(media.frame){
+  differenceSamples.push({job,frame:media.frame,label,fps});refreshDifferences();
   const frame=document.createElement("img");frame.src=convertFileSrc(media.frame);frame.alt="Decoded midpoint of this exact encoded output";frame.title="Decoded midpoint (no lossy proxy)";
   const detail=document.createElement("details"),summary=document.createElement("summary");summary.textContent="Compare decoded midpoint image";detail.open=true;detail.append(summary,frame);card.append(detail);
   player.onerror=()=>{player.hidden=true;detail.open=true;card.append(text("p","HEVC playback unavailable here. This is a decoded midpoint of the actual sample, not a re-encoded proxy."))};
  }else player.onerror=()=>{player.hidden=true;card.append(text("p","HEVC playback and decoded midpoint are unavailable. Open the actual sample with an external player."))};
- const bytes=s.outputBytes,projected=bytes==null||!media.durationMs?null:bytes*job.fullDurationMs/media.durationMs;
+ const bytes=s.outputBytes,cover=job.coverBytes??0,projected=bytes==null||!media.durationMs?null:Math.max(0,bytes-cover)*job.fullDurationMs/media.durationMs+cover;
  const kbps=bytes==null||!media.durationMs?null:Math.round(bytes*8/media.durationMs);
  const reduction=projected==null||!job.sourceBytes?null:100*(1-projected/job.sourceBytes);
  const p=document.createElement("p");p.textContent=`Sample: ${encodeSize(bytes)} · ${kbps==null?"—":kbps+" kbps"} · Encode + verify: ${(s.elapsedMs/1000).toFixed(1)} s
@@ -659,7 +696,7 @@ $("startSample").onclick=()=>void run(async()=>{
   }
   if(sampleSession.tools!==toolsKey)throw Error("Media tools changed. Clear the comparison before testing again.");
   const base=sampleSession,variant=structuredClone(base.project);
-  variant.crf=project.crf;variant.preset=project.preset;variant.encoder=structuredClone(project.encoder);variant.outputFps=project.outputFps;
+  variant.crf=project.crf;variant.preset=project.preset;variant.encoder=structuredClone(project.encoder);variant.outputFps=project.outputFps;variant.denoise=project.denoise;
   const label=sampleConfigLabel(variant);
   const job=await invoke<SampleJob>("start_sample",{project:variant,startMs:base.startMs,lengthMs:base.lengthMs,selectedClip:base.selectedClip,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
   activeJob=true;preparing=false;
@@ -677,7 +714,7 @@ $("startSample").onclick=()=>void run(async()=>{
   }
   if(s.state!=="complete")throw Error(s.message);
   const media=await invoke<SampleMedia>("sample_result",{directory:job.directory,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
-  addSampleCard(job,s,media,label);$("sampleStatus").textContent="Sample verified. Adjust encoder, quality or preset, then encode another sample of the same interval.";
+  addSampleCard(job,s,media,label,resolvedRate(variant).rate);$("sampleStatus").textContent="Sample verified. Adjust encoder, quality, preset, frame rate or denoise, then encode another sample of the same interval.";
  }catch(e){$("sampleStatus").textContent=String(e)}
  finally{activeJob=false;preparing=false;sampleBusy=false;$("cancelSample").hidden=true;$("cancel").hidden=true;$("sampleProgress").hidden=true;syncSampleControls()}
 });
@@ -687,7 +724,7 @@ $("clearSamples").onclick=()=>void run(async()=>{
  sampleBusy=true;preparing=true;syncSampleControls();
  try{
   for(const v of $("sampleResults").querySelectorAll("video")){v.pause();v.removeAttribute("src");v.load()}
-  await invoke("clear_samples");$("sampleResults").replaceChildren();sampleSession=null;$("sampleInterval").textContent="";$("sampleStatus").textContent="Comparison cleared.";$("samplePlayback").hidden=true;$<HTMLInputElement>("sampleSeek").value="0";
+  resetDifference();await invoke("clear_samples");differenceSamples.length=0;refreshDifferences();$("sampleResults").replaceChildren();sampleSession=null;$("sampleInterval").textContent="";$("sampleStatus").textContent="Comparison cleared.";$("samplePlayback").hidden=true;$<HTMLInputElement>("sampleSeek").value="0";
  }catch(e){$("sampleStatus").textContent=String(e)}
  finally{sampleBusy=false;preparing=false;syncSampleControls()}
 });
@@ -703,6 +740,7 @@ async function pollJob(){try{
 $<HTMLInputElement>("name").onchange=e=>{project.name=(e.target as HTMLInputElement).value;change()};
 $<HTMLInputElement>("crf").onchange=e=>{const selected=project.encoder.selected,value=Math.min(51,Math.max(encoderControls[selected].min,Math.floor(Number((e.target as HTMLInputElement).value)||0)));if(selected==="cpu")project.crf=value;else project.encoder[selected].quality=value;change();renderEncoderSettings()};
 $<HTMLSelectElement>("preset").onchange=e=>{const selected=project.encoder.selected,preset=(e.target as HTMLSelectElement).value;if(selected==="cpu")project.preset=preset;else project.encoder[selected].preset=preset;change();renderEncoderSettings()};
+$<HTMLSelectElement>("denoise").onchange=e=>{project.denoise=(e.target as HTMLSelectElement).value as Denoise;change()};
 $("cropDetect").onclick=()=>void run(async()=>{const b=$<HTMLButtonElement>("cropDetect");b.disabled=true;$("cropHint").textContent="Checking two samples per clip…";try{const r=await invoke<{crop:Crop|null;samples:number;message:string}>("detect_crop",{project,ffmpeg:ffmpeg()});$("cropHint").textContent=`${r.message} (${r.samples} samples)`;if(r.crop)setCropFields(r.crop)}finally{b.disabled=false}});
 $("cropApply").onclick=()=>{const n=(id:string)=>Number($<HTMLInputElement>(id).value);project.crop={width:n("cw"),height:n("ch"),x:n("cx"),y:n("cy")};change();$("cropHint").textContent="Crop selected; export validates it against every source frame."};
 $("cropClear").onclick=()=>{project.crop=null;setCropFields(null);change()};
@@ -716,6 +754,26 @@ $("trimClip").onclick=()=>menuAction(i=>{showClipDetails(i);$("clipPanel").query
 $("toggleChapter").onclick=()=>menuAction(i=>{project.clips[i].chapter=!project.clips[i].chapter;change()});
 $("clipDetails").onclick=()=>showClipDetails();
 $("closeClip").onclick=()=>$<HTMLDialogElement>("clipDialog").close();
+function renderCoverArt(){
+ const cover=project.tracks.coverArt,preview=$<HTMLImageElement>("coverArtPreview"),status=$("coverArtStatus");
+ $("clearCoverArt").hidden=!cover;
+ preview.hidden=!cover;
+ status.textContent=cover?cover.path.split(/[\\/]/).at(-1)??cover.path:"No cover art. The selected image is attached as MP4 artwork, not added to the timeline.";
+ if(cover){preview.src=convertFileSrc(cover.path);preview.onerror=()=>{if(project.tracks.coverArt===cover){preview.hidden=true;status.textContent="Cover preview unavailable. Select the image again if it has moved."}}}
+ else{preview.onerror=null;preview.removeAttribute("src")}
+}
+$("chooseCoverArt").onclick=()=>void run(async()=>{
+ const path=await open({filters:[{name:"JPEG or PNG artwork",extensions:["jpg","jpeg","png"]}]});
+ if(typeof path!=="string")return;
+ const current=project,revision=projectRevision,b=$<HTMLButtonElement>("chooseCoverArt");
+ b.disabled=true;try{
+  $("coverArtStatus").textContent="Validating cover image…";
+  const cover=await invoke<CoverArt>("select_cover_art",{path,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
+  if(current!==project||revision!==projectRevision)return;
+  project.tracks.coverArt=cover;change();renderCoverArt();
+ }catch(e){renderCoverArt();$("coverArtStatus").textContent=String(e)}finally{b.disabled=false}
+});
+$("clearCoverArt").onclick=()=>{project.tracks.coverArt=null;change();renderCoverArt()};
 function renderTrackSettings(){
  const panel=$("trackSettings"),t=project.tracks;panel.replaceChildren();
  function language(label:string,value:string,set:(code:string)=>void,placeholder="Auto / preserve"){
@@ -752,7 +810,7 @@ function renderTrackSettings(){
  panel.append(text("p","The selected language is permanently rendered with a black outline and omitted from soft tracks; other languages remain selectable. Preview uses approximate browser styling; installed fonts, libass layout, source cropping and renderer metrics may differ."));
 
 }
-$("encodeSettings").onclick=()=>{renderEncoderSettings();renderTrackSettings();syncSampleControls();$<HTMLDialogElement>("encodeDialog").showModal();void refreshEncoders()};
+$("encodeSettings").onclick=()=>{renderEncoderSettings();renderTrackSettings();renderCoverArt();syncSampleControls();$<HTMLDialogElement>("encodeDialog").showModal();void refreshEncoders()};
 $("closeEncode").onclick=()=>$<HTMLDialogElement>("encodeDialog").close();
 $("omit").onclick=()=>menuAction(i=>{project.clips.splice(i,1);resetPreview();change()});
 document.addEventListener("pointerdown",e=>{if(!$("menu").contains(e.target as Node))$("menu").hidden=true});document.addEventListener("keydown",e=>{if(e.key==="Escape")$("menu").hidden=true});

@@ -64,7 +64,7 @@ fn identify(path:&str,prior:&MediaIdentity,cancel:&AtomicBool,notify:&mut impl F
 }
 pub fn fill(project:&mut Project,cancel:&AtomicBool,mut progress:impl FnMut(Progress))->Result<(),String>{
     let mut paths:BTreeMap<String,MediaIdentity>=BTreeMap::new();
-    for (path,identity) in project.clips.iter().flat_map(|c|std::iter::once((&c.path,&c.identity)).chain(c.subtitles.iter().map(|s|(&s.path,&s.identity)))){
+    for (path,identity) in project.clips.iter().flat_map(|c|std::iter::once((&c.path,&c.identity)).chain(c.subtitles.iter().map(|s|(&s.path,&s.identity)))).chain(project.tracks.cover_art.iter().map(|c|(&c.path,&c.identity))){
         let slot=paths.entry(path.clone()).or_default();
         if let (Some(a),Some(b))=(&slot.sha256,&identity.sha256){if !a.eq_ignore_ascii_case(b){return Err(format!("Conflicting saved hashes for {path}"))}}
         if identity.sha256.is_some(){*slot=identity.clone()}
@@ -80,6 +80,7 @@ pub fn fill(project:&mut Project,cancel:&AtomicBool,mut progress:impl FnMut(Prog
         c.identity=paths[&c.path].clone();
         for s in &mut c.subtitles{s.identity=paths[&s.path].clone()}
     }
+    if let Some(cover)=&mut project.tracks.cover_art{cover.identity=paths[&cover.path].clone();}
     progress(Progress{completed:total,total,file:String::new(),bytes:0,length:0});
     Ok(())
 }

@@ -10,6 +10,7 @@ pub struct SampleJob {
     pub duration_ms:u64,
     pub full_duration_ms:u64,
     pub source_bytes:u64,
+    pub cover_bytes:u64,
 }
 fn timeline_duration(project:&Project)->Result<u64,String>{
     project.clips.iter().try_fold(0u64, |sum,c|sum.checked_add(c.effective_duration().checked_mul(u64::from(c.repeats)).ok_or("Timeline duration overflow")?).ok_or("Timeline duration overflow".into()))
@@ -71,7 +72,8 @@ pub fn start(runner:&Runner,cache:&EncoderCache,project:&Project,dir:&Path,ffmpe
     let end=start_ms.checked_add(timeline_duration(&sample)?).ok_or("Sample timeline overflow")?;
     let cues=project::slice_subtitles(project::timeline_subtitles(project,None)?,start_ms,end);
     let job=project::export_with_subtitles(&sample,folder.path(),ffmpeg,ffprobe,Some(cues))?;
-    let result=SampleJob{directory:job.directory.clone(),start_ms,duration_ms:job.duration_ms,full_duration_ms,source_bytes};
+    let cover_bytes=if let Some(cover)=&job.expected_cover{fs::metadata(Path::new(&job.directory).join(if cover.codec_name=="png"{"cover.png"}else{"cover.jpg"})).map_err(|e|e.to_string())?.len()}else{0};
+    let result=SampleJob{directory:job.directory.clone(),start_ms,duration_ms:job.duration_ms,full_duration_ms,source_bytes,cover_bytes};
     runner.start_job(job,ffmpeg,ffprobe)?;
     folder.keep();
     Ok(result)
@@ -114,8 +116,9 @@ mod tests{
         assert!(made.status.success(),"{}",String::from_utf8_lossy(&made.stderr));
         let clips=project::import_files(vec![src.clone()],"ffprobe").unwrap().clips;
         let mut p:Project=serde_json::from_value(serde_json::json!({"version":1,"name":"fixture","clips":clips,"crf":25,"preset":"fast","crop":null})).unwrap();
+        p.denoise=project::Denoise::Light;
         p.clips[0].trim_start_ms=1000;p.clips[0].trim_end_ms=Some(3000);p.clips[0].repeats=4;
-        let (s,start)=slice(&p,500,5000,None).unwrap();assert_eq!(start,500);assert_eq!(timeline_duration(&s).unwrap(),5000);
+        let (s,start)=slice(&p,500,5000,None).unwrap();assert_eq!(start,500);assert_eq!(timeline_duration(&s).unwrap(),5000);assert_eq!(s.denoise,project::Denoise::Light);
         assert_eq!(s.clips.iter().map(|c|(c.trim_start_ms,c.trim_end())).collect::<Vec<_>>(),vec![(1500,3000),(1000,3000),(1000,2500)]);
         let (s,_)=slice(&p,500,5000,Some(0)).unwrap();assert_eq!(timeline_duration(&s).unwrap(),2000);assert_eq!(s.clips[0].repeats,1);
         assert_eq!(source_size(&p).unwrap(),fs::metadata(&src).unwrap().len());

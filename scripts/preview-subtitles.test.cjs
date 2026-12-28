@@ -4,13 +4,15 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('nod
 const {execFileSync}=require('node:child_process');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'shipwright-subtitle-preview-'));
 const dist=path.resolve(__dirname,'../dist');
-const mime={'.html':'text/html','.js':'text/javascript','.css':'text/css','.webm':'video/webm'};
+const mime={'.html':'text/html','.js':'text/javascript','.css':'text/css','.webm':'video/webm','.png':'image/png'};
 let browser,server,page;
 (async()=>{
  for(const [n,color] of [[1,'blue'],[2,'darkgreen']])execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',`color=c=${color}:s=640x360:r=30:d=3`,'-c:v','libvpx-vp9','-an',path.join(root,'clip'+n+'.webm')]);
+ execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=orange:s=128x96','-frames:v','1','-threads','1',path.join(root,'art.png')]);
+ for(const [n,color] of [[1,'blue'],[2,'darkgreen']])execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',`color=c=${color}:s=640x360`,'-frames:v','1','-threads','1',path.join(root,'clip'+n+'.png')]);
  server=http.createServer((req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1').pathname;
-  const file=/^\/clip[12]\.webm$/.test(url)?path.join(root,path.basename(url)):path.resolve(dist,'.'+(url==='/'?'/index.html':url));
+  const file=/^\/(?:clip[12]\.(?:webm|png)|art\.png)$/.test(url)?path.join(root,path.basename(url)):path.resolve(dist,'.'+(url==='/'?'/index.html':url));
   if(!(file.startsWith(dist+path.sep)||file.startsWith(root+path.sep))||!fs.existsSync(file)||!fs.statSync(file).isFile()){res.writeHead(404).end();return}
   const size=fs.statSync(file).size,type=mime[path.extname(file)]??'application/octet-stream';
   const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range??'');
@@ -25,7 +27,8 @@ let browser,server,page;
   const clips=[mk(1,['zho','eng']),mk(2,['zho'])];let seq=0,jobPoll=0,samplePoll=-1,sampleCount=0,firstSample=null;
   window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},transformCallback:()=>++seq,unregisterCallback:()=>{},convertFileSrc:p=>p.replace('/scene_loopA.webm','/clip1.webm').replace('/scene_loopB.webm','/clip2.webm'),
   invoke:async(cmd,args)=>{
-    if(cmd.includes('plugin:dialog|open'))return args?.options?.directory?'/synthetic-job':['/clip1.webm','/clip2.webm'];
+    if(cmd.includes('plugin:dialog|open'))return args?.options?.directory?'/synthetic-job':args?.options?.filters?.some(f=>f.extensions?.includes('png'))?'/art.png':['/clip1.webm','/clip2.webm'];
+    if(cmd==='select_cover_art'){if(args.path!=='/art.png')throw Error('Unexpected cover path');return {path:args.path}}
     if(cmd.includes('plugin:dialog|message'))return 'Yes';
     if(cmd==='check_tools')return {ffmpeg:'ffmpeg',ffprobe:'ffprobe',ffmpegOk:true,ffprobeOk:true,canDownload:false};
     if(cmd==='import_clips')return {clips,sourceDirectory:'/synthetic',unmatchedSubtitles:[],errors:[]};
@@ -49,17 +52,18 @@ let browser,server,page;
     }
     if(cmd==='clip_proxy'||cmd==='clip_thumbnail')return '/clip1.webm';
     if(cmd==='detect_encoders'){window.lastProbeFps=args.outputFps;return [{encoder:'cpu',available:true}]};if(cmd==='list_projects')return [];
-    if(cmd==='export_job')return {directory:'/synthetic-job',args:[],durationMs:4000,languages:['eng','zho']};
+    if(cmd==='export_job'){if(args.project.tracks.coverArt!==null)throw Error('Cleared cover remained in export');return {directory:'/synthetic-job',args:[],durationMs:4000,languages:['eng','zho']}};
     if(cmd==='start_sample'){
       const key=JSON.stringify([args.startMs,args.lengthMs,args.selectedClip,args.project.clips,args.project.crop,args.project.tracks]);
       if(firstSample!==null&&firstSample!==key)throw Error("Sample interval/settings drift");
       firstSample=key;
-      if(args.project.crf!==[20,24][sampleCount])throw Error("Unexpected sample quality");
-      if(args.project.outputFps!==['60/1','30/1'][sampleCount])throw Error('Unexpected sample output frame rate');
+      if(args.project.crf!==[20,24,24][sampleCount])throw Error("Unexpected sample quality");
+      if(args.project.outputFps!==['60/1','30/1','60/1'][sampleCount])throw Error('Unexpected sample output frame rate');
+      if(args.project.denoise!==['off','light','medium'][sampleCount])throw Error('Unexpected denoise setting');
       sampleCount++;samplePoll=0;
       return {directory:'/sample-job-'+sampleCount,startMs:0,durationMs:2000,fullDurationMs:4000,sourceBytes:16*1024**2}
     }
-    if(cmd==='sample_result'){samplePoll=-1;return {video:'/clip1.webm',frame:null,durationMs:2000}}
+    if(cmd==='sample_result'){samplePoll=-1;return {video:'/clip1.webm',frame:sampleCount===1?'/clip1.png':'/clip2.png',durationMs:2000}}
     if(cmd==='clear_samples'){firstSample=null;return null}
     if(cmd==='encode_status'&&samplePoll>=0)return {state:samplePoll++<1?'running':'complete',encodedMs:2000,totalMs:2000,directory:'/sample-job-'+sampleCount,message:'Sample complete',elapsedMs:1250,etaMs:null,outputBytes:(sampleCount===1?2:1)*1024**2,projectedBytes:null};
     if(cmd==='start_encode'){jobPoll=0;return null}
@@ -76,6 +80,14 @@ let browser,server,page;
  const waitCaption=async text=>{await page.waitForFunction(t=>!document.querySelector('#previewCaption').hidden&&document.querySelector('#previewCaption').textContent===t,text);assert.equal(await caption.textContent(),text)};
  await seek(.7);await waitCaption('English synthetic cue');
  await page.locator('#encodeSettings').click();
+ assert.equal(await page.locator('#coverArtPreview').isVisible(),false);
+ await page.locator('#chooseCoverArt').click();
+ await page.waitForFunction(()=>{const i=document.querySelector('#coverArtPreview');return !i.hidden&&i.complete&&i.naturalWidth===128});
+ assert.match(await page.locator('#coverArtStatus').textContent(),/art\.png/);
+ await page.locator('#clearCoverArt').click();
+ assert.equal(await page.locator('#coverArtPreview').isVisible(),false);
+ assert.match(await page.locator('#coverArtStatus').textContent(),/No cover art/);
+ console.log('PASS: optional cover picker, local preview and clear');
  const fps=page.getByRole('combobox',{name:'Output frame rate'});
  assert.equal(await fps.inputValue(),'original');
  await page.waitForFunction(()=>window.lastProbeFps==='30/1'&&document.querySelector('#outputFpsHint').textContent.includes('30 fps (source nominal)'));
@@ -131,11 +143,13 @@ let browser,server,page;
  await page.locator('#encodeSettings').click();
  await page.locator('#sampleComparison > summary').click();
  await page.locator('#sampleSource').selectOption('timeline');
+ assert.equal(await page.locator('#denoise').inputValue(),'off');
  await page.locator('#startSample').click();
  await page.waitForFunction(()=>document.querySelectorAll('.sampleCard').length===1);
  assert.match(await page.locator('.sampleCard').first().textContent(),/Estimated full size: ~4.0 MiB.*75% smaller/s);
  assert.equal(await page.locator('#sampleSource').isDisabled(),true);
  await page.locator('#crf').fill('24');await page.locator('#crf').press('Tab');
+ await page.locator('#denoise').selectOption('light');
  await fps.selectOption('30/1');await page.waitForFunction(()=>window.lastProbeFps==='30/1'&&document.querySelector('#encoderStatus').textContent.includes('30 fps'));
  await page.locator('#startSample').click();
  await page.waitForFunction(()=>document.querySelectorAll('.sampleCard').length===2);
@@ -144,9 +158,22 @@ let browser,server,page;
  await page.waitForFunction(()=>Array.from(document.querySelectorAll('.sampleCard video')).every(v=>v.readyState>=1));
  await page.locator('#sampleSeek').evaluate(el=>{el.value='400';el.dispatchEvent(new Event('input'))});
  await page.waitForFunction(()=>Array.from(document.querySelectorAll('.sampleCard video')).every(v=>Math.abs(v.currentTime-.4)<.08));
+ assert.match(await page.locator('.sampleCard').nth(1).textContent(),/Denoise light/);
+ await page.locator('#showDifference').click();
+ await page.waitForFunction(()=>document.querySelector('#differenceStatus').textContent.includes('Different nominal frame rates'));
+ await page.locator('#denoise').selectOption('medium');
+ await fps.selectOption('60/1');await page.waitForFunction(()=>window.lastProbeFps==='60/1'&&document.querySelector('#encoderStatus').textContent.includes('60 fps'));
+ await page.locator('#startSample').click();
+ await page.waitForFunction(()=>document.querySelectorAll('.sampleCard').length===3);
+ assert.match(await page.locator('.sampleCard').nth(2).textContent(),/Denoise medium/);
+ await page.locator('#differenceB').selectOption('2');await page.locator('#showDifference').click();
+ await page.waitForFunction(()=>document.querySelectorAll('#differenceView img').length===2);
+ assert.equal(await page.locator('#differenceView img').nth(1).evaluate(el=>getComputedStyle(el).mixBlendMode),'difference');
+ assert.match(await page.locator('#differenceStatus').textContent(),/640×360/);
  assert.deepEqual(await names(),['Synthetic 1','Synthetic 2']);
  await page.locator('#clearSamples').click();await page.waitForFunction(()=>document.querySelectorAll('.sampleCard').length===0);
  assert.equal(await page.locator('#sampleSource').isDisabled(),false);
+ assert.equal(await page.locator('#sampleDifference').isVisible(),false);
  await page.locator('#closeEncode').click();
  console.log('PASS: same interval and baseline settings across two independent sample encodes, measured size comparison, clear without timeline edits.');
  await page.locator('#export').click();await page.waitForFunction(()=>!document.querySelector('#encode').disabled);
