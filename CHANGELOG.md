@@ -1,5 +1,12 @@
 # Changelog
 
+## Nightly – compact assembly workspace
+
+- Compact two-pane workspace with height-capped preview, horizontal timeline, full-height independent clip board, and separate clip details/encode dialogs. Grid cards no longer display unnecessary arrow controls.
+- Rename inline by double-clicking a clip name or via the context menu, and edit its order number to insert at an exact position. Right-click either board or timeline for common clip actions.
+- Live filename filter (Ctrl+F), Ctrl/Shift multi-selection, select visible and bulk repeat counts; filtering leaves the timeline unchanged.
+- GPL-3.0 project license and visible version/channel badge; license included in portable packaging.
+
 ## Nightly – portable settings and project library
 
 - Store bundled media-tool paths relative to Shipwright data, migrate previous absolute managed paths, preserve external mappings, and resolve from the current data directory for every import, preview, crop and encode.

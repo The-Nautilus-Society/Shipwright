@@ -26,28 +26,31 @@ let observer:IntersectionObserver|null=null;
 const thumbnails=new Map<string,string>();
 const pendingThumbs=new Map<string,Promise<string>>();
 let gridView=localStorage.getItem("orderView")==="grid";
+let boardFilter="", batchSelection=new Set<string>(), selectionAnchor:string|null=null;
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const root=$<HTMLDivElement>("app");
 root.innerHTML=`
-<header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression</small></div></div><div class="actions">
-<button id="new">New</button><button id="import">Import folder</button><button id="importFiles">Import files</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="export" class="primary">Prepare encode</button><button id="settings">Settings</button></div></header>
+<header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression <span id="buildBadge" class="buildBadge">dev</span></small></div></div><div class="actions">
+<button id="new">New</button><button id="import">Import folder</button><button id="importFiles">Import files</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="encodeSettings">Encode settings</button><button id="export" class="primary">Prepare encode</button><button id="settings">Settings</button></div></header>
 <main><section class="workspace"><div class="sectionHead"><h2 id="projectTitle">Untitled project</h2><span id="summary">0 clips</span></div>
 <div class="row wrap"><label class="field grow">Project name<input id="name"/></label><label class="field">Saved &amp; recent projects<select id="recent"><option value="">Choose…</option></select></label></div>
 <div class="row wrap"><span id="toolState" class="hint">Checking media tools…</span><button id="configureTools" hidden>Configure media tools</button></div>
-<details id="projectMedia" class="tools" open><summary id="mediaSummary">Project media overview</summary><div id="mediaGroups"></div></details>
+<details id="projectMedia" class="tools"><summary id="mediaSummary">Project media overview</summary><div id="mediaGroups"></div></details>
 <div id="importStatus" class="importStatus" role="status">Import a folder, select files, or drop videos here.</div>
 <div class="preview"><video id="video" controls preload="metadata"></video><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button></div></div>
-<div class="sectionHead"><h2>Timeline</h2><span id="runtime">00:00:00</span></div>
+<div class="sectionHead"><h2>Timeline</h2><div class="row"><span id="runtime">00:00:00</span><button id="clipDetails" disabled>Clip details</button></div></div>
 <div class="row timelineControls"><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><input id="playhead" aria-label="Timeline position" type="range" min="0" max="1" value="0" step="100"><span id="position">00:00:00</span></div>
-<p class="hint">Drop videos anywhere to import. Drag timeline blocks to reorder; right-click to repeat or remove. Original media is not modified.</p><div id="timeline" class="timeline"></div>
-<div class="sectionHead"><h2>Clip order</h2><button id="orderView">Grid view</button></div><div id="list" class="list"></div></section><aside><h2>Selected clip</h2><div id="clipPanel">No clip selected.</div><hr><h2>Export settings</h2><label class="field">Quality (CRF)<input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"><option>fast</option><option>medium</option><option selected>slow</option><option>slower</option></select></label><p class="hint">HEVC Main10 · 60fps · source dimensions · AAC · MP4 · one final encode</p>
+<div id="timeline" class="timeline"></div><p class="hint compactHint">Drag to reorder · Right-click for repeat, rename and chapter options.</p>
+<section class="jobPanel"><div class="sectionHead"><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
+</section></section><aside class="board"><div class="sectionHead"><div><h2>Clip order</h2><small id="boardCount">0 clips</small></div><button id="orderView">Grid view</button></div><div class="boardFilter"><input id="clipFilter" type="search" placeholder="Filter filename… (Ctrl+F)" aria-label="Filter clips by filename"/><button id="selectVisible">Select visible</button><button id="clearSelection">Clear</button></div><div class="row bulkControls"><span id="selectionCount">0 selected</span><label>Repeats <input id="bulkRepeat" type="number" min="1" max="100" value="2" aria-label="Bulk repeat count"/></label><button id="applyRepeat" disabled>Apply</button></div><p class="hint compactHint">Drag or edit a number to reorder · Double-click names to rename · Ctrl/Shift-click to select.</p><div id="list" class="list"></div></aside></main>
+<dialog id="clipDialog"><div class="sectionHead"><h2>Clip details</h2><button id="closeClip">Close</button></div><div id="clipPanel">No clip selected.</div></dialog>
+<dialog id="encodeDialog"><div class="sectionHead"><h2>Encode settings</h2><button id="closeEncode">Close</button></div><label class="field">Quality (CRF)<input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"><option>fast</option><option>medium</option><option selected>slow</option><option>slower</option></select></label><p class="hint">HEVC Main10 · 60fps · source dimensions · AAC · MP4 · one final encode</p>
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
-<hr><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
-<hr><h2>Updates</h2><p id="version">Development</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></aside></main>
-<dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables. Paths starting with ./ are relative to Shipwright-data (or the app data folder).</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section></dialog>
+</dialog>
+<dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables. Paths starting with ./ are relative to Shipwright-data (or the app data folder).</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section><section class="tools"><h2>Updates</h2><p id="version">Development</p><p class="hint">GPL-3.0-only · Copyright (C) 2026 CuddleBear</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></section></dialog>
 <dialog id="unsavedDialog"><h2>Save project changes?</h2><p>Your timeline has unsaved changes.</p><form method="dialog" class="row wrap"><button value="save" class="primary" autofocus>Save</button><button value="discard">Discard</button><button value="cancel">Cancel</button></form></dialog>
 <dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
-<div id="menu" class="menu" hidden><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="omit">Remove clip</button></div>`;
+<div id="menu" class="menu" hidden><button id="rename">Rename clip</button><button id="clipMenuDetails">Clip details…</button><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="toggleChapter">Toggle chapter</button><button id="omit">Remove clip</button></div>`;
 const fmt=(ms:number)=>{const s=Math.floor(Math.max(0,ms)/1000);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":")};
 const ffmpeg=()=>$<HTMLInputElement>("ffmpeg").value;
 const ffprobe=()=>$<HTMLInputElement>("ffprobe").value;
@@ -78,7 +81,7 @@ function choose(i:number,rep=0,offset=0,play=false){
 }
 function move(from:number,to:number){
  if(from<0||to<0||from===to||from>=project.clips.length||to>=project.clips.length)return;
- const [c]=project.clips.splice(from,1);project.clips.splice(to,0,c);resetPreview();change();choose(to);
+ const [c]=project.clips.splice(from,1);project.clips.splice(to,0,c);resetPreview();change();choose(to);$("list").querySelector(`.clipRow[data-index="${to}"]`)?.scrollIntoView({block:"nearest"});
 }
 function button(label:string,callback:()=>void){const b=document.createElement("button");b.type="button";b.textContent=label;b.onclick=callback;return b}
 function text(tag:string,value:string){const e=document.createElement(tag);e.textContent=value;return e}
@@ -101,6 +104,45 @@ function reorderPointer(el:HTMLElement,i:number,selector:string,canStart:(e:Poin
  };
  return ()=>{const wasMoved=moved;moved=false;return wasMoved}
 }
+function visibleClips(){const q=boardFilter.trim().toLowerCase();return project.clips.map((c,i)=>({c,i})).filter(({c})=>!q||c.label.toLowerCase().includes(q)||(c.path.split(/[\\/]/).at(-1)??c.path).toLowerCase().includes(q))}
+function resetBoard(){boardFilter="";$<HTMLInputElement>("clipFilter").value="";batchSelection.clear();selectionAnchor=null}
+function selectBoard(i:number,e:MouseEvent){
+ const c=project.clips[i];if(!c)return;
+ const ctrl=e.ctrlKey||e.metaKey,vis=visibleClips().map(({c})=>c.path);
+ if(e.shiftKey&&selectionAnchor&&vis.includes(selectionAnchor)){
+  if(!ctrl)batchSelection.clear();
+  const a=vis.indexOf(selectionAnchor),b=vis.indexOf(c.path);for(const p of vis.slice(Math.min(a,b),Math.max(a,b)+1))batchSelection.add(p);
+ }else if(ctrl){if(batchSelection.has(c.path))batchSelection.delete(c.path);else batchSelection.add(c.path);selectionAnchor=c.path}
+ else{batchSelection=new Set([c.path]);selectionAnchor=c.path;timelinePlaying=false;choose(i);return}
+ render();
+}
+function showClipMenu(e:MouseEvent,i:number){
+ e.preventDefault();e.stopPropagation();menuIndex=i;const menu=$("menu");menu.hidden=false;
+ const rect=menu.getBoundingClientRect();menu.style.left=Math.max(0,Math.min(e.clientX,window.innerWidth-rect.width-4))+"px";menu.style.top=Math.max(0,Math.min(e.clientY,window.innerHeight-rect.height-4))+"px";
+}
+function renameClip(i:number){
+ const c=project.clips[i];if(!c)return;
+ const name=$("list").querySelector<HTMLElement>(`.clipRow[data-index="${i}"] .clipName`);if(!name)return;
+ const input=document.createElement("input");input.className="renameInput";input.value=c.label;input.setAttribute("aria-label","Clip name");name.replaceWith(input);
+ input.onpointerdown=e=>e.stopPropagation();input.onclick=e=>e.stopPropagation();
+ let done=false;const finish=(commit:boolean)=>{if(done)return;done=true;const label=input.value.trim();if(commit&&label&&label!==c.label){c.label=label;change()}else render()};
+ input.onkeydown=e=>{if(e.key==="Enter"||e.key==="Escape"){e.preventDefault();e.stopPropagation();finish(e.key==="Enter")}};input.onblur=()=>finish(true);input.scrollIntoView({block:"nearest"});input.focus();input.select();
+}
+function editPosition(index:HTMLButtonElement,i:number){
+ const input=document.createElement("input");input.type="number";input.min="1";input.max=String(project.clips.length);input.step="1";input.value=String(i+1);input.className="positionInput";input.setAttribute("aria-label","Move clip to position");index.replaceWith(input);
+ input.onpointerdown=e=>e.stopPropagation();input.onclick=e=>e.stopPropagation();
+ let done=false;const finish=(commit:boolean,restoreFocus=false)=>{if(done)return;done=true;const n=Number(input.value);
+  if(commit&&Number.isInteger(n)&&n>=1&&n<=project.clips.length&&n!==i+1){move(i,n-1);return}
+  if(commit&&(!Number.isInteger(n)||n<1||n>project.clips.length))importMessage(`Enter a clip position between 1 and ${project.clips.length}.`,true);
+  input.replaceWith(index);if(restoreFocus)index.focus();
+ };
+ input.onkeydown=e=>{if(e.key==="Enter"||e.key==="Escape"){e.preventDefault();e.stopPropagation();finish(e.key==="Enter",true)}};input.onblur=()=>finish(true);input.focus();input.select();
+}
+function showClipDetails(i=selected){
+ if(i<0)return;
+ if(i!==selected){timelinePlaying=false;choose(i)}
+ const dialog=$<HTMLDialogElement>("clipDialog");if(!dialog.open)dialog.showModal();
+}
 function videoDescription(c:Clip){
  const v=c.streams.find(s=>s.codecType==="video");if(!v)return "Unknown video stream";
  const [n,d]=v.rFrameRate?.split("/").map(Number)??[];
@@ -120,34 +162,44 @@ function renderMediaGroups(){
 }
 function render(){
  $("projectTitle").textContent=project.name+(dirty?" *":"");
- renderMediaGroups();const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;$("runtime").textContent=fmt(total);
+ renderMediaGroups();const visible=visibleClips(),visiblePaths=new Set(visible.map(({c})=>c.path));
+ batchSelection=new Set([...batchSelection].filter(p=>visiblePaths.has(p)));if(selectionAnchor&&!visiblePaths.has(selectionAnchor))selectionAnchor=null;
+ $("boardCount").textContent=boardFilter.trim()?`${visible.length}/${project.clips.length} clips`:`${project.clips.length} clips`;
+ $("selectionCount").textContent=`${batchSelection.size} selected`;
+ $<HTMLButtonElement>("applyRepeat").disabled=batchSelection.size===0;$<HTMLButtonElement>("clearSelection").disabled=batchSelection.size===0;$<HTMLButtonElement>("selectVisible").disabled=visible.length===0;
+ const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;$("runtime").textContent=fmt(total);
  $<HTMLInputElement>("playhead").max=String(Math.max(total,1));
  $("playTimeline").textContent=timelinePlaying?"⏸ Pause timeline":"▶ Play timeline";
- const tl=$("timeline"),list=$("list"),scroll=tl.scrollLeft;
+ const tl=$("timeline"),list=$("list"),scroll=tl.scrollLeft,boardScroll=list.scrollTop;
  observer?.disconnect();tl.replaceChildren();list.replaceChildren();list.classList.toggle("gridView",gridView);$("orderView").textContent=gridView?"List view":"Grid view";
  observer=new IntersectionObserver(entries=>{for(const e of entries){if(e.isIntersecting){const img=e.target as HTMLImageElement;observer?.unobserve(img);const c=project.clips[Number(img.dataset.index)];if(c)thumbnail(c,img)}}},{rootMargin:"120px"});
  project.clips.forEach((c,i)=>{
-  const block=button("",()=>{if(wasMoved())return;timelinePlaying=false;choose(i)});const wasMoved=reorderPointer(block,i,".block");block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(112,Math.min(480,c.durationMs*c.repeats/1000*4))}px`;block.title=`${fmt(c.durationMs*c.repeats)}`;block.dataset.index=String(i);
+  const block=button("",()=>{if(wasMoved())return;timelinePlaying=false;choose(i)});const wasMoved=reorderPointer(block,i,".block");block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(90,Math.min(280,c.durationMs*c.repeats/1000*3))}px`;block.title=`${fmt(c.durationMs*c.repeats)}`;block.dataset.index=String(i);
   const img=document.createElement("img");img.alt="";img.className="thumb";img.dataset.index=String(i);img.loading="lazy";img.draggable=false;
   const name=text("span",c.label),info=text("small",`${fmt(c.durationMs)} ×${c.repeats}${c.chapter?" · chapter":""}`);
   block.append(img,name,info);
-  block.oncontextmenu=e=>{e.preventDefault();menuIndex=i;const menu=$("menu");menu.hidden=false;menu.style.left=Math.max(0,Math.min(e.clientX,window.innerWidth-160))+"px";menu.style.top=Math.max(0,Math.min(e.clientY,window.innerHeight-145))+"px"};
+  block.oncontextmenu=e=>showClipMenu(e,i);
   tl.append(block);observer?.observe(img);
-  const row=document.createElement("div");row.className="row clipRow"+(selected===i?" selected":"");row.dataset.index=String(i);
-  const rowMoved=reorderPointer(row,i,".clipRow",e=>!(e.target as HTMLElement).closest("button"));
-  row.onclick=e=>{if((e.target as HTMLElement).closest("button")||rowMoved())return;timelinePlaying=false;choose(i)};
+  if(!visiblePaths.has(c.path))return;
+  const row=document.createElement("div");row.className="clipRow"+(selected===i?" selected":"")+(batchSelection.has(c.path)?" batchSelected":"");row.dataset.index=String(i);
+  const rowMoved=reorderPointer(row,i,".clipRow",e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!(e.target as HTMLElement).closest("button,input,.clipName"));
+  row.onclick=e=>{if((e.target as HTMLElement).closest("button,input")||rowMoved())return;if((e.target as HTMLElement).closest(".clipName")&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey)return;selectBoard(i,e)};
+  row.oncontextmenu=e=>showClipMenu(e,i);
   const thumb=document.createElement("img");thumb.alt="";thumb.className="orderThumb";thumb.draggable=false;thumb.dataset.index=String(i);
-  const nameCell=text("span",c.label);const controls=document.createElement("div");controls.className="row orderControls";
-  const top=button("⇈",()=>move(i,0));top.title="Move to top";top.disabled=i===0;
-  controls.append(top,button("↑",()=>move(i,i-1)),button("↓",()=>move(i,i+1)));
-  row.append(button(String(i+1),()=>{timelinePlaying=false;choose(i)}),thumb,nameCell,text("small",`${fmt(c.durationMs)} ×${c.repeats} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`),controls);list.append(row);observer?.observe(thumb);
- });tl.scrollLeft=scroll;
+  const nameCell=text("span",c.label);nameCell.className="clipName";nameCell.title=c.label+" · Double-click to rename";nameCell.ondblclick=e=>{e.stopPropagation();if(!e.ctrlKey&&!e.shiftKey&&!e.metaKey)renameClip(i)};
+  const label=document.createElement("div");label.className="clipText";label.append(nameCell,text("small",`${fmt(c.durationMs)} ×${c.repeats}${c.chapter?" · chapter":""} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`));
+  const index=button(String(i+1),()=>editPosition(index,i));index.className="clipIndex";index.title="Move clip to position "+(i+1)+" · click to edit";
+  row.append(index,thumb,label);
+  if(!gridView){const controls=document.createElement("div");controls.className="row orderControls";const top=button("⇈",()=>move(i,0));top.title="Move to top";top.disabled=i===0;controls.append(top,button("↑",()=>move(i,i-1)),button("↓",()=>move(i,i+1)));row.append(controls)}
+  list.append(row);observer?.observe(thumb);
+ });if(!visible.length)list.append(text("p",project.clips.length?"No clips match this filter.":"Import or drop video files to start."));tl.scrollLeft=scroll;list.scrollTop=boardScroll;
+ $<HTMLButtonElement>("clipDetails").disabled=selected<0;
  const pane=$("clipPanel");pane.replaceChildren();const c=project.clips[selected];
  if(!c){pane.textContent="No clip selected.";return}
  pane.append(text("p",c.path));
  const identity=document.createElement("details");identity.append(text("summary","Media identity"),text("p",c.sha256?"SHA-256: "+c.sha256:"SHA-256 will be calculated on first save."));pane.append(identity);
  const v=c.streams.find(s=>s.codecType==="video");if(v)pane.append(text("small",videoDescription(c)));
- const label=document.createElement("input");label.value=c.label;label.onchange=()=>{c.label=label.value;change()};pane.append(field("Clip label / chapter name",label));
+ pane.prepend(text("h3",c.label));
  const count=document.createElement("input");count.type="number";count.min="1";count.max="100";count.value=String(c.repeats);count.onchange=()=>{c.repeats=Math.min(100,Math.max(1,Math.floor(Number(count.value)||1)));repetition=Math.min(repetition,c.repeats-1);change()};pane.append(field("Repeat count",count));
  const chapter=document.createElement("input");chapter.type="checkbox";chapter.checked=c.chapter;chapter.onchange=()=>{c.chapter=chapter.checked;change()};pane.append(field("Create chapter",chapter));
  c.warnings.forEach(w=>pane.append(text("p",w)));
@@ -181,8 +233,8 @@ async function canDiscard(){
  const decision=await new Promise<string>(resolve=>modal.addEventListener("close",()=>resolve(modal.returnValue),{once:true}));
  return decision==="discard"||decision==="save"&&await saveProject();
 }
-async function load(path:string){if(!await canDiscard())return;const p=await invoke<Project>("load_project",{path});project=p;projectPath=path;dirty=false;resetPreview();thumbnails.clear();syncFields();remember(path);render();status("Project opened.")}
-$("new").onclick=()=>void run(async()=>{if(!await canDiscard())return;project=fresh();projectPath=null;dirty=false;resetPreview();thumbnails.clear();syncFields();render();status("New project.")});
+async function load(path:string){if(!await canDiscard())return;const p=await invoke<Project>("load_project",{path});project=p;resetBoard();projectPath=path;dirty=false;resetPreview();thumbnails.clear();syncFields();remember(path);render();status("Project opened.")}
+$("new").onclick=()=>void run(async()=>{if(!await canDiscard())return;project=fresh();resetBoard();projectPath=null;dirty=false;resetPreview();thumbnails.clear();syncFields();render();status("New project.")});
 let importing=false;
 function importMessage(message:string,error=false){const el=$("importStatus");el.textContent=message;el.classList.toggle("error",error)}
 async function checkTools():Promise<ToolStatus>{
@@ -258,6 +310,16 @@ $("save").onclick=()=>void run(async()=>{await saveProject()});
 $("saveAs").onclick=()=>void run(async()=>{await saveProject(true)});
 $("open").onclick=()=>void run(async()=>{const p=await open({defaultPath:projectsDir||undefined,filters:[{name:"Shipwright project",extensions:["json"]}]});if(typeof p==="string")await load(p)});
 $<HTMLSelectElement>("recent").onchange=e=>{const path=(e.target as HTMLSelectElement).value;if(path)void run(()=>load(path))};
+$<HTMLInputElement>("clipFilter").oninput=e=>{boardFilter=(e.target as HTMLInputElement).value;render();$("list").scrollTop=0};
+$("selectVisible").onclick=()=>{batchSelection=new Set(visibleClips().map(({c})=>c.path));selectionAnchor=visibleClips()[0]?.c.path??null;render()};
+$("clearSelection").onclick=()=>{batchSelection.clear();selectionAnchor=null;render()};
+$("applyRepeat").onclick=()=>{const n=Number($<HTMLInputElement>("bulkRepeat").value);if(!Number.isInteger(n)||n<1||n>100){importMessage("Repeat count must be a whole number from 1 to 100.",true);return}
+ const targets=visibleClips().filter(({c})=>batchSelection.has(c.path));if(!targets.length)return;
+ for(const {c} of targets)c.repeats=n;
+ if(selected>=0)repetition=Math.min(repetition,project.clips[selected].repeats-1);
+ change();importMessage(`Set ${targets.length} selected clips to ${n} repeats.`);
+};
+document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="f"&&!document.querySelector("dialog[open]")){e.preventDefault();const field=$<HTMLInputElement>("clipFilter");field.focus();field.select()}});
 $("orderView").onclick=()=>{gridView=!gridView;localStorage.setItem("orderView",gridView?"grid":"list");render()};
 $("repeatLoops").onclick=()=>void run(async()=>{const loops=project.clips.filter(c=>/loop/i.test(c.label));if(!loops.length){status("No named loop clips found.");return}if(await ask(`Set ${loops.length} clips with 'loop' in their filename to two repetitions?`)){for(const c of loops)c.repeats=2;change()}});
 $("export").onclick=()=>void run(async()=>{if(activeJob)throw Error("An encode is running");const directory=await open({directory:true});if(typeof directory!=="string")return;const b=$<HTMLButtonElement>("export");b.disabled=true;status("Validating clip metadata and preparing the job…");try{const job=await invoke<ExportJob>("export_job",{project,directory,ffprobe:ffprobe()});exported=true;$<HTMLButtonElement>("encode").disabled=false;status(`Prepared ${job.directory}\nDuration: ${fmt(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`)}finally{b.disabled=false}});
@@ -274,9 +336,16 @@ function menuAction(action:(index:number)=>void){if(menuIndex>=0)action(menuInde
 $("loop").onclick=()=>menuAction(i=>{const c=project.clips[i];c.repeats=Math.min(100,c.repeats+1);change()});
 $("unloop").onclick=()=>menuAction(i=>{const c=project.clips[i];c.repeats=Math.max(1,c.repeats-1);change()});
 $("top").onclick=()=>menuAction(i=>move(i,0));
+$("rename").onclick=()=>menuAction(renameClip);
+$("clipMenuDetails").onclick=()=>menuAction(showClipDetails);
+$("toggleChapter").onclick=()=>menuAction(i=>{project.clips[i].chapter=!project.clips[i].chapter;change()});
+$("clipDetails").onclick=()=>showClipDetails();
+$("closeClip").onclick=()=>$<HTMLDialogElement>("clipDialog").close();
+$("encodeSettings").onclick=()=>$<HTMLDialogElement>("encodeDialog").showModal();
+$("closeEncode").onclick=()=>$<HTMLDialogElement>("encodeDialog").close();
 $("omit").onclick=()=>menuAction(i=>{project.clips.splice(i,1);resetPreview();change()});
 document.addEventListener("pointerdown",e=>{if(!$("menu").contains(e.target as Node))$("menu").hidden=true});document.addEventListener("keydown",e=>{if(e.key==="Escape")$("menu").hidden=true});
-$("timeline").onscroll=()=>{$("menu").hidden=true};
+$("timeline").onscroll=$("list").onscroll=()=>{$("menu").hidden=true};
 $("playTimeline").onclick=()=>{if(timelinePlaying){timelinePlaying=false;video().pause();render();return}if(!project.clips.length)return;timelinePlaying=true;seekTo(Number($<HTMLInputElement>("playhead").value),true)};
 $<HTMLInputElement>("playhead").onchange=e=>seekTo(Number((e.target as HTMLInputElement).value),timelinePlaying);
 video().onloadedmetadata=()=>{const v=video();v.currentTime=Math.min(pendingSeek,Math.max(0,v.duration-.01));if(v.dataset.autoPlay){delete v.dataset.autoPlay;void v.play().catch(()=>{})}};
@@ -293,7 +362,7 @@ void getCurrentWindow().onCloseRequested(async e=>{
   catch(err){importMessage(String(err),true)}finally{closing=false}
  }
 }).catch(e=>importMessage("Window close handler: "+e,true));
-void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");void refreshSavedProjects().catch(e=>status("Could not list saved projects: "+e));$("version").textContent=`${version} · ${channel}${portable?" · portable":""}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
+void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");void refreshSavedProjects().catch(e=>status("Could not list saved projects: "+e));$("buildBadge").textContent=`v${version} · ${channel}`;$("version").textContent=`${version} · ${channel}${portable?" · portable":""} · ${signed?"signed release":"unsigned development"}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
 $("check").onclick=()=>void run(async()=>{try{update=await check();$("changes").textContent=update?`Version ${update.version}\n${update.body??""}`:"Up to date.";$("install").hidden=!update||portable;if(update&&portable)$("changes").textContent+="\nDownload the signed portable ZIP from the release page."}catch(e){$("changes").textContent=`Update check unavailable. Private GitHub releases require authorized distribution.\n${e}`}});
 $("install").onclick=()=>void run(async()=>{if(!update||portable||activeJob)return;if(dirty&&!await saveProject())return;if(!await ask(`Install signed version ${update.version} and restart?`))return;await update.downloadAndInstall(e=>{if(e.event==="Started")status("Downloading update…");if(e.event==="Finished")status("Verified download; installing…")});await relaunch()});
 syncFields();refreshRecent();render();

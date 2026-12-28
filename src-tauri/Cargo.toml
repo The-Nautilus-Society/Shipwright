@@ -2,6 +2,7 @@
 name = "shipwright"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Local-first video assembly and compression"
 authors = ["CuddleBear92"]
 [lib]

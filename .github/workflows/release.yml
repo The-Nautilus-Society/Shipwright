@@ -123,6 +123,8 @@ jobs:
           $zip = "portable-output/Shipwright_${env:SHIPWRIGHT_VERSION}_x64-portable.zip"
           Copy-Item -LiteralPath 'src-tauri/target/release/shipwright.exe' -Destination (Join-Path $stage 'Shipwright.exe')
           Copy-Item -LiteralPath (Join-Path $stage 'Shipwright.exe') -Destination $exe
+          Copy-Item -LiteralPath LICENSE -Destination (Join-Path $stage 'LICENSE.txt')
+          Copy-Item -LiteralPath THIRD_PARTY_NOTICES.md -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
           New-Item -ItemType File -Path (Join-Path $stage 'portable') | Out-Null
           Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Value 'Extract the whole ZIP into a writable folder. Shipwright-data is created beside the executable. To manually update, close Shipwright and replace Shipwright.exe only. Preserve the portable marker and data folder. Installed edition updates are not used in portable mode.'
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
