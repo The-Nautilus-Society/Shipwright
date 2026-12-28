@@ -288,15 +288,15 @@ pub fn verify_main10_rate(path: &Path, ffprobe: &str, rate: FrameRate, expected_
     let mut command = crate::media::command(if ffprobe.trim().is_empty() { "ffprobe" } else { ffprobe });
     command.args(["-v", "error", "-select_streams", "V:0",
                   "-show_entries", "stream=codec_name,profile,pix_fmt,r_frame_rate,nb_frames", "-of", "json"]).arg(path);
-    let output = bounded(command, PROBE_TIMEOUT)?;
-    let output: ProbeOutput = serde_json::from_str(&output).map_err(|e| format!("Cannot inspect encoded video: {e}"))?;
+    let raw = bounded(command, PROBE_TIMEOUT)?;
+    let output: ProbeOutput = serde_json::from_str(&raw).map_err(|e| format!("Cannot inspect encoded video: {e}"))?;
     if output.streams.iter().any(|v|
         v.codec_name.as_deref() == Some("hevc")
         && v.profile.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("main 10"))
         && v.pix_fmt.as_deref() == Some("yuv420p10le")
         && v.r_frame_rate.as_deref().and_then(|s|FrameRate::parse(s).ok()) == Some(rate)
         && expected_frames.is_none_or(|n| v.nb_frames.as_deref().and_then(|s|s.parse().ok())==Some(n))
-    ) { Ok(()) } else { Err(format!("Encoder output was not HEVC Main10, 10-bit, {} fps with the expected frame count {:?}. Probe: {}",rate.label(),expected_frames,output.chars().take(600).collect::<String>())) }
+    ) { Ok(()) } else { Err(format!("Encoder output was not HEVC Main10, 10-bit, {} fps with the expected frame count {:?}. Probe: {}",rate.label(),expected_frames,raw.chars().take(600).collect::<String>())) }
 }
 
 #[cfg(test)]
