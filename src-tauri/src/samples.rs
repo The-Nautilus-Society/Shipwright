@@ -118,7 +118,7 @@ mod tests{
         let mut p:Project=serde_json::from_value(serde_json::json!({"version":1,"name":"fixture","clips":clips,"crf":25,"preset":"fast","crop":null})).unwrap();
         p.denoise=project::Denoise::Light;
         p.clips[0].trim_start_ms=1000;p.clips[0].trim_end_ms=Some(3000);p.clips[0].repeats=4;
-        let (s,start)=slice(&p,500,5000,None).unwrap();assert_eq!(start,500);assert_eq!(timeline_duration(&s).unwrap(),5000);assert_eq!(s.denoise,project::Denoise::Light);
+        let (s,sample_start)=slice(&p,500,5000,None).unwrap();assert_eq!(sample_start,500);assert_eq!(timeline_duration(&s).unwrap(),5000);assert_eq!(s.denoise,project::Denoise::Light);
         assert_eq!(s.clips.iter().map(|c|(c.trim_start_ms,c.trim_end())).collect::<Vec<_>>(),vec![(1500,3000),(1000,3000),(1000,2500)]);
         let (s,_)=slice(&p,500,5000,Some(0)).unwrap();assert_eq!(timeline_duration(&s).unwrap(),2000);assert_eq!(s.clips[0].repeats,1);
         assert_eq!(source_size(&p).unwrap(),fs::metadata(&src).unwrap().len());

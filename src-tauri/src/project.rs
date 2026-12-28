@@ -473,7 +473,7 @@ fn merge_overlaps(mut cues:Vec<Cue>)->Vec<Cue>{
 }
 pub(crate) fn timeline_subtitles(p:&Project,only:Option<&str>)->Result<SubtitleTimeline>{
     p.validate()?;
-    let total=timeline_duration(p)?;let mut cursor=0;let mut all=SubtitleTimeline::new();
+    let total=timeline_duration(p)?;let mut cursor=0u64;let mut all=SubtitleTimeline::new();
     for clip in &p.clips{
         let mut languages=BTreeSet::new();let mut subtitles=Vec::new();
         for sub in &clip.subtitles{
