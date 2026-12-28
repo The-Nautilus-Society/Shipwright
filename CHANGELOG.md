@@ -6,6 +6,7 @@
 - Keep each subtitle language together across imported clips and put the English output track first, including language metadata overrides. When audio is tagged Japanese, mark the English subtitle track default, not forced; other tracks remain selectable.
 - Repeat detected consecutive camera-angle loops as ordered groups (A, B, C, A, B, C) on request, reset loops, and remove selected timeline entries without touching source files.
 - Subtitle validation identifies the exact SRT file, clip, cue and invalid timestamp range instead of a generic timing error.
+- Fullscreen shows only the player and captions, not the rest of the editing workspace.
 
 ## 0.1.11 Nightly – non-destructive clip trimming (#2)
 

@@ -43,6 +43,8 @@ let browser,server,page;
  const video=page.locator('#video'),caption=page.locator('#previewCaption');const seek=async t=>{await video.evaluate((v,t)=>{v.currentTime=t},t);await page.waitForFunction(t=>{const v=document.querySelector('#video');return v.readyState>=2&&!v.seeking&&Math.abs(v.currentTime-t)<.06},t)};
  const waitCaption=async text=>{await page.waitForFunction(t=>!document.querySelector('#previewCaption').hidden&&document.querySelector('#previewCaption').textContent===t,text);assert.equal(await caption.textContent(),text)};
  await seek(.7);await waitCaption('English synthetic cue');
+ await page.locator('#fullscreenPreview').click();await page.waitForFunction(()=>document.fullscreenElement?.id==='previewStage');await waitCaption('English synthetic cue');
+ await page.locator('#exitFullscreen').click();await page.waitForFunction(()=>!document.fullscreenElement);
  if(process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT)await page.screenshot({path:process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT});
  await page.selectOption('#previewSubtitle','zho');await waitCaption('Chinese synthetic cue');
  await page.selectOption('#previewSubtitle','off');assert.equal(await caption.isVisible(),false);
