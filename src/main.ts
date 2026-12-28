@@ -7,6 +7,7 @@ import { open, save, ask } from "@tauri-apps/plugin-dialog";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import "./style.css";
+import releaseHistory from "./releaseHistory.json";
 
 type MediaIdentity = {sha256?:string;sha256Size?:number;sha256Modified?:string};
 type Subtitle = {path:string;language:string} & MediaIdentity;
@@ -21,7 +22,10 @@ type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;
 const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null});
 let savedProjects:string[]=[];
 let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
-let saving=false, downloadingTools=false, closing=false;
+let saving=false, downloadingTools=false, closing=false, preparing=false, updating=false, checking=false;
+let signedBuild=false, installedVersion="0.0.0", installedChannel="development", portableUpdater=false, historyPage=0, historyMore=false, historyLoading=false;
+type ReleaseNote={version:string;date:string;title:string;body:string;prerelease:boolean};
+let releases:ReleaseNote[]=[...releaseHistory];
 let observer:IntersectionObserver|null=null;
 const thumbnails=new Map<string,string>();
 const pendingThumbs=new Map<string,Promise<string>>();
@@ -30,7 +34,7 @@ let boardFilter="", batchSelection=new Set<string>(), selectionAnchor:string|nul
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const root=$<HTMLDivElement>("app");
 root.innerHTML=`
-<header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression <span id="buildBadge" class="buildBadge">dev</span></small></div></div><div class="actions">
+<header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression <button id="buildBadge" class="buildBadge" title="Left-click: changelog · Right-click: check for updates">dev</button></small></div></div><div class="actions">
 <button id="new">New</button><button id="import">Import folder</button><button id="importFiles">Import files</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="encodeSettings">Encode settings</button><button id="export" class="primary">Prepare encode</button><button id="settings">Settings</button></div></header>
 <main><section class="workspace"><div class="sectionHead"><h2 id="projectTitle">Untitled project</h2><span id="summary">0 clips</span></div>
 <div class="row wrap"><label class="field grow">Project name<input id="name"/></label><label class="field">Saved &amp; recent projects<select id="recent"><option value="">Choose…</option></select></label></div>
@@ -48,6 +52,8 @@ root.innerHTML=`
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
 </dialog>
 <dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables. Paths starting with ./ are relative to Shipwright-data (or the app data folder).</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section><section class="tools"><h2>Updates</h2><p id="version">Development</p><p class="hint">GPL-3.0-only · Copyright (C) 2026 CuddleBear</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></section></dialog>
+<dialog id="changelogDialog"><div class="sectionHead"><h2>What's new</h2><button id="closeChangelog">Close</button></div><div class="row wrap changelogMeta"><span id="installedVersion">Installed: …</span><span id="updateOffer" class="hint">Checking…</span><button id="changelogCheck">Check now</button><button id="changelogInstall" class="primary" hidden>Install &amp; restart</button><label class="onlyNew"><input id="onlyNew" type="checkbox"/> From installed version on</label></div><p id="historyStatus" class="hint"></p><div id="changelogList"></div><button id="olderReleases" hidden>Older releases</button></dialog>
+<dialog id="updateProgress"><div class="sectionHead"><h2>Installing signed update</h2></div><p id="updateProgressText">Preparing…</p><progress id="updateProgressBar" max="100"></progress><p class="hint">Shipwright will restart after the verified update. Your projects, media, and application data remain in place.</p></dialog>
 <dialog id="unsavedDialog"><h2>Save project changes?</h2><p>Your timeline has unsaved changes.</p><form method="dialog" class="row wrap"><button value="save" class="primary" autofocus>Save</button><button value="discard">Discard</button><button value="cancel">Cancel</button></form></dialog>
 <dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
 <div id="menu" class="menu" hidden><button id="rename">Rename clip</button><button id="clipMenuDetails">Clip details…</button><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="toggleChapter">Toggle chapter</button><button id="omit">Remove clip</button></div>`;
@@ -322,8 +328,8 @@ $("applyRepeat").onclick=()=>{const n=Number($<HTMLInputElement>("bulkRepeat").v
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="f"&&!document.querySelector("dialog[open]")){e.preventDefault();const field=$<HTMLInputElement>("clipFilter");field.focus();field.select()}});
 $("orderView").onclick=()=>{gridView=!gridView;localStorage.setItem("orderView",gridView?"grid":"list");render()};
 $("repeatLoops").onclick=()=>void run(async()=>{const loops=project.clips.filter(c=>/loop/i.test(c.label));if(!loops.length){status("No named loop clips found.");return}if(await ask(`Set ${loops.length} clips with 'loop' in their filename to two repetitions?`)){for(const c of loops)c.repeats=2;change()}});
-$("export").onclick=()=>void run(async()=>{if(activeJob)throw Error("An encode is running");const directory=await open({directory:true});if(typeof directory!=="string")return;const b=$<HTMLButtonElement>("export");b.disabled=true;status("Validating clip metadata and preparing the job…");try{const job=await invoke<ExportJob>("export_job",{project,directory,ffprobe:ffprobe()});exported=true;$<HTMLButtonElement>("encode").disabled=false;status(`Prepared ${job.directory}\nDuration: ${fmt(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`)}finally{b.disabled=false}});
-$("encode").onclick=()=>void run(async()=>{if(!exported||activeJob)return;if(!await ask("Start the HEVC encode? FFmpeg may use substantial CPU and disk space."))return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
+$("export").onclick=()=>void run(async()=>{if(activeJob||updating)throw Error("An encode or update is running");const directory=await open({directory:true});if(typeof directory!=="string")return;const b=$<HTMLButtonElement>("export");b.disabled=true;preparing=true;status("Validating clip metadata and preparing the job…");try{const job=await invoke<ExportJob>("export_job",{project,directory,ffprobe:ffprobe()});exported=true;$<HTMLButtonElement>("encode").disabled=false;status(`Prepared ${job.directory}\nDuration: ${fmt(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`)}finally{b.disabled=false;preparing=false}});
+$("encode").onclick=()=>void run(async()=>{if(!exported||activeJob||updating)return;if(!await ask("Start the HEVC encode? FFmpeg may use substantial CPU and disk space."))return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
 $("cancel").onclick=()=>void run(async()=>{if(await ask("Cancel this encode? The partial output will be kept for review."))await invoke("cancel_encode")});
 async function pollJob(){try{const s=await invoke<JobStatus>("encode_status");$<HTMLProgressElement>("encodeProgress").value=s.totalMs?Math.round(s.encodedMs*100/s.totalMs):0;status(`${s.state} · ${fmt(s.encodedMs)}/${fmt(s.totalMs)}\n${s.message}\n${s.directory}`);activeJob=["running","cancelling","verifying"].includes(s.state);$("cancel").hidden=s.state!=="running";if(activeJob)setTimeout(pollJob,750)}catch(e){status(e);setTimeout(pollJob,2000)}}
 $<HTMLInputElement>("name").onchange=e=>{project.name=(e.target as HTMLInputElement).value;change()};
@@ -354,7 +360,7 @@ video().onended=()=>{if(!timelinePlaying||selected<0)return;const c=project.clip
 video().onerror=()=>{if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
 $("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=0;video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});
 void getCurrentWindow().onCloseRequested(async e=>{
- if(saving||importing||downloadingTools||activeJob||closing){
+ if(saving||importing||downloadingTools||preparing||updating||activeJob||closing){
   e.preventDefault();if(!closing){const message="Finish the current save, import, tool setup or encode before closing.";status(message);importMessage(message,true)}return
  }
  if(dirty){e.preventDefault();closing=true;
@@ -362,7 +368,84 @@ void getCurrentWindow().onCloseRequested(async e=>{
   catch(err){importMessage(String(err),true)}finally{closing=false}
  }
 }).catch(e=>importMessage("Window close handler: "+e,true));
-void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");void refreshSavedProjects().catch(e=>status("Could not list saved projects: "+e));$("buildBadge").textContent=`v${version} · ${channel}`;$("version").textContent=`${version} · ${channel}${portable?" · portable":""} · ${signed?"signed release":"unsigned development"}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
-$("check").onclick=()=>void run(async()=>{try{update=await check();$("changes").textContent=update?`Version ${update.version}\n${update.body??""}`:"Up to date.";$("install").hidden=!update||portable;if(update&&portable)$("changes").textContent+="\nDownload the signed portable ZIP from the release page."}catch(e){$("changes").textContent=`Update check unavailable. Private GitHub releases require authorized distribution.\n${e}`}});
-$("install").onclick=()=>void run(async()=>{if(!update||portable||activeJob)return;if(dirty&&!await saveProject())return;if(!await ask(`Install signed version ${update.version} and restart?`))return;await update.downloadAndInstall(e=>{if(e.event==="Started")status("Downloading update…");if(e.event==="Finished")status("Verified download; installing…")});await relaunch()});
+function compareVersion(a:string,b:string){const aa=a.split(".").map(Number),bb=b.split(".").map(Number);for(let i=0;i<3;i++){const n=(aa[i]||0)-(bb[i]||0);if(n)return n}return 0}
+function renderUpdateStatus(message:string){
+ const available=!!update,manual=portable&&!portableUpdater;
+ $("buildBadge").textContent=`v${installedVersion} · ${installedChannel}${available?" → v"+update!.version:""}`;
+ $("buildBadge").classList.toggle("available",available);
+ $("buildBadge").title="Installed v"+installedVersion+(available?" · v"+update!.version+" available":"")+" · Left-click: changelog · Right-click: check";
+ $("updateOffer").textContent=message;
+ $("changes").textContent=message+(available&&update?.body?"\n"+update.body:"");
+ $("installedVersion").textContent="Installed: v"+installedVersion;
+ for(const id of ["install","changelogInstall"]){const b=$<HTMLButtonElement>(id);b.hidden=!available||manual||!signedBuild;b.disabled=checking||updating}
+ for(const id of ["check","changelogCheck"])$<HTMLButtonElement>(id).disabled=!signedBuild||checking||updating;
+}
+async function checkUpdates(){
+ if(checking||updating||!signedBuild)return;
+ checking=true;renderUpdateStatus("Checking for updates…");
+ try{if(update){await update.close().catch(()=>{});update=null}update=await check();
+  renderUpdateStatus(update?`v${update.version} available${portable&&!portableUpdater?" · manual portable ZIP":""}`:"You’re up to date.");
+ }catch(e){renderUpdateStatus("Update check unavailable: "+String(e))}
+ finally{checking=false;for(const id of ["check","changelogCheck"])$<HTMLButtonElement>(id).disabled=!signedBuild||updating;for(const id of ["install","changelogInstall"])$<HTMLButtonElement>(id).disabled=updating}
+ renderChangelog();
+}
+function renderChangelog(){
+ const container=$("changelogList");container.replaceChildren();
+ const onlyNew=$<HTMLInputElement>("onlyNew").checked;
+ const list=releases.filter(r=>(installedChannel!=="stable"||!r.prerelease||r.version===installedVersion)&&(!onlyNew||compareVersion(r.version,installedVersion)>=0)).sort((a,b)=>compareVersion(b.version,a.version));
+ for(const r of list){
+  const comparison=compareVersion(r.version,installedVersion),entry=document.createElement("article");entry.className="releaseEntry"+(comparison===0?" current":comparison>0?" newer":"");
+  const header=document.createElement("div");header.className="row wrap releaseHead";header.append(text("strong","v"+r.version),text("small",r.prerelease?"nightly":"stable"));
+  if(comparison===0)header.append(text("span","Installed"));else if(comparison>0)header.append(text("span","Not installed"));
+  header.append(text("small",r.date.slice(0,10)),button("GitHub ↗",()=>void run(async()=>{await invoke("open_release",{version:r.version})})));entry.append(header,text("h3",r.title||"Release notes"),text("pre",r.body||"No notes"));container.append(entry);
+ }
+ $("olderReleases").hidden=!historyMore;$<HTMLButtonElement>("olderReleases").disabled=historyLoading;
+}
+async function loadChangelog(reset=false){
+ if(historyLoading)return;
+ if(reset){historyPage=0;historyMore=false}
+ historyLoading=true;$("historyStatus").textContent="Loading release notes from GitHub…";renderChangelog();
+ try{const data=await invoke<{releases:ReleaseNote[];hasMore:boolean}>("release_history",{page:historyPage+1});
+  const byVersion=new Map(releases.map(r=>[r.version,r]));for(const r of data.releases)byVersion.set(r.version,r);releases=[...byVersion.values()];historyPage++;historyMore=data.hasMore;$("historyStatus").textContent="";
+ }catch(e){$("historyStatus").textContent="Using cached release history. "+String(e)}
+ finally{historyLoading=false;renderChangelog()}
+}
+function openChangelog(){
+ const dialog=$<HTMLDialogElement>("changelogDialog");if(!dialog.open)dialog.showModal();renderChangelog();
+ if(!historyPage)void loadChangelog();void checkUpdates();
+}
+async function installUpdate(){
+ if(!update||updating||checking||activeJob||preparing||saving||importing||downloadingTools)return;
+ if(portable&&!portableUpdater)return;
+ const offer=update;
+ if(!await ask(`Install signed version ${offer.version} and restart?${dirty?" Your project will be saved first.":""}`))return;
+ if(dirty&&!await saveProject())return;
+ updating=true;const modal=$<HTMLDialogElement>("updateProgress");
+ modal.showModal();$("updateProgressText").textContent="Downloading verified update…";const bar=$<HTMLProgressElement>("updateProgressBar");bar.removeAttribute("value");
+ try{
+  if(portable)await invoke("install_portable_update",{version:offer.version});
+  else{let downloaded=0,total:number|undefined;await offer.downloadAndInstall(e=>{
+   if(e.event==="Started"){total=e.data.contentLength;downloaded=0;$("updateProgressText").textContent="Downloading update…"}
+   if(e.event==="Progress"){downloaded+=e.data.chunkLength;if(total)bar.value=downloaded/total*100}
+   if(e.event==="Finished"){$("updateProgressText").textContent="Verified download; installing…";bar.value=100}
+  });await relaunch()}
+ }catch(e){updating=false;modal.close();renderUpdateStatus("Update failed: "+String(e));status(e)}
+}
+void listen<{message:string;downloaded:number;total:number|null}>("portable-update-progress",({payload})=>{
+ $("updateProgressText").textContent=payload.message;const p=$<HTMLProgressElement>("updateProgressBar");
+ if(payload.total)p.value=payload.downloaded/payload.total*100;else p.removeAttribute("value");
+});
+$<HTMLDialogElement>("updateProgress").oncancel=e=>e.preventDefault();
+$("buildBadge").onclick=openChangelog;$("buildBadge").oncontextmenu=e=>{e.preventDefault();void checkUpdates()};
+$("closeChangelog").onclick=()=>$<HTMLDialogElement>("changelogDialog").close();
+$<HTMLInputElement>("onlyNew").onchange=renderChangelog;$("olderReleases").onclick=()=>void loadChangelog();
+$("check").onclick=$("changelogCheck").onclick=()=>void checkUpdates();
+$("install").onclick=$("changelogInstall").onclick=()=>void run(installUpdate);
+void run(async()=>{
+ installedVersion=await getVersion();installedChannel=await invoke<string>("release_channel");signedBuild=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");portableUpdater=await invoke<boolean>("portable_update_supported");projectsDir=await invoke<string>("project_directory");void refreshSavedProjects().catch(e=>status("Could not list saved projects: "+e));
+ $("version").textContent=`${installedVersion} · ${installedChannel}${portable?" · portable":""} · ${signedBuild?"signed release":"unsigned development"}`;
+ renderUpdateStatus(signedBuild?"Ready to check for updates.":"Unsigned development build. Updates are disabled.");
+ const outcome=await invoke<string|null>("portable_update_result");if(outcome)status(outcome);
+ if(signedBuild)void checkUpdates();
+});
 syncFields();refreshRecent();render();

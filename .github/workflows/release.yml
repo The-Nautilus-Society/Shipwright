@@ -159,6 +159,7 @@ jobs:
       TAG: v${{ needs.plan.outputs.version }}
       CHANNEL: ${{ needs.plan.outputs.channel }}
     steps:
+      - uses: actions/checkout@v4
       - name: Verify all platforms have update signatures
         shell: bash
         run: |
@@ -166,6 +167,15 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*portable.zip.sig' --pattern '*portable.exe.sig'
           jq -e --arg version "${TAG#v}" '.version == $version and ([.platforms["windows-x86_64"], .platforms["linux-x86_64"], .platforms["darwin-aarch64"], .platforms["darwin-x86_64"]] | all(. != null and (.signature|length)>0))' latest.json
+          # Fill the release and updater changelog from the newest authored section.
+          awk '/^## / { if (seen++) exit } seen { print }' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' | grep -F 'Full Changelog' > compare-link.txt || true
+          if [[ -s compare-link.txt ]]; then printf '\n' >> release-notes.md; cat compare-link.txt >> release-notes.md; fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          jq --rawfile notes release-notes.md '.notes = $notes' latest.json > latest-with-notes.json
+          mv latest-with-notes.json latest.json
+          gh release upload "$TAG" latest.json --clobber --repo "$GITHUB_REPOSITORY"
           if [[ "$CHANNEL" == stable ]]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           else

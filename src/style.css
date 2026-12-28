@@ -93,3 +93,6 @@ dialog .tools{margin-top:12px}
 
 .list:not(.gridView) .clipRow:has(.positionInput){grid-template-columns:54px 70px minmax(0,1fr) auto}
 @media(max-width:1100px){.list:not(.gridView) .clipRow:has(.positionInput){grid-template-columns:54px 54px minmax(0,1fr) auto}}
+
+.buildBadge{font-size:11px;vertical-align:middle;cursor:pointer}.buildBadge.available{background:#40365e;color:#ddd0ff;border-color:var(--accent)}
+#changelogDialog{width:min(900px,95vw);max-height:88vh}.changelogMeta{margin:12px 0;align-items:center;font-size:12px}.onlyNew{margin-left:auto;display:flex;gap:4px;align-items:center;color:#a3aec3}#changelogList{max-height:62vh;overflow:auto;display:grid;gap:7px}.releaseEntry{padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:#151a24}.releaseEntry.current{border-color:var(--accent)}.releaseEntry.newer{background:#2b2940}.releaseHead span{color:#bfaaff;font-size:11px;border:1px solid var(--line);padding:2px 5px;border-radius:4px}.releaseHead small:last-child{margin-left:auto}.releaseEntry h3{margin:6px 0 3px}.releaseEntry pre{margin:0;white-space:pre-wrap;font-family:inherit;font-size:12px;line-height:1.45}.releaseEntry pre:empty{display:none}#olderReleases{margin-top:8px}#olderReleases[hidden],#changelogInstall[hidden]{display:none}#updateProgressBar{width:100%;accent-color:var(--accent)}

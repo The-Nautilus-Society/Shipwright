@@ -1,5 +1,12 @@
 # Changelog
 
+## Nightly – signed portable updates and changelog
+
+- Left-click the installed version badge to open the complete release history; right-click to check for updates. Show installed/newer builds and filter from the installed release.
+- Windows x64 portable updates download the exact version-bound, independently signed EXE, stage it beside the portable installation, then wait for the previous process to exit before replacing it. Keep the previous executable for rollback, never invoke MSI, and preserve Shipwright-data.
+- Save changed projects before restarting and never interrupt running encodes.
+- Backfilled release notes and populate future signed release feeds with the current human-readable changelog.
+
 ## Nightly – compact assembly workspace
 
 - Compact two-pane workspace with height-capped preview, horizontal timeline, full-height independent clip board, and separate clip details/encode dialogs. Grid cards no longer display unnecessary arrow controls.

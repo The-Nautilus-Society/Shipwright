@@ -3,6 +3,7 @@ mod media;
 mod encoding;
 mod identity;
 mod tools;
+mod updates;
 use project::{Project, ExportJob};
 use std::{fs, path::{Path,PathBuf}};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -155,6 +156,7 @@ fn release_channel() -> &'static str { option_env!("SHIPWRIGHT_CHANNEL").unwrap_
 fn signing_enabled() -> bool { option_env!("SHIPWRIGHT_SIGNED") == Some("1") }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if updates::run_helper_if_requested(){return}
     tauri::Builder::default().manage(encoding::Runner::default()).manage(identity::SaveState::default())
         .plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -167,6 +169,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![import_clips, check_tools, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }
