@@ -15,3 +15,6 @@ src-tauri/gen/
 .env*
 
 src-tauri/icons/
+
+portable-output/
+Shipwright-data/

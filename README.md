@@ -2,19 +2,23 @@
 
 **Video Assembly & Compression**
 
-A local-first desktop tool for arranging existing media clips into an archival video. Shipwright is part of The Nautilus Society.
+A local-first desktop tool for arranging existing clips into an archival video. Shipwright is part of The Nautilus Society.
 
-## MVP
+## Try the Nightly
 
-- Import a folder or individual clips; inspect stream metadata and pair subtitle files by normalized filename and language.
-- Arrange clips in a timeline, reorder and repeat blocks, add chapter markers and preview the original media.
-- Save and reopen a small local project document; media is referenced, never copied into the project or repository.
-- Set one output canvas/crop per project. Preserve source aspect ratio by default and distinguish black padding from picture content.
-- Export a reproducible FFmpeg job with input order, repeat expansion, chapter metadata and retimed soft subtitles. Validate compatible streams before lossless concatenation; use a single final video encode when conversion is necessary.
-- Provide an HEVC Main10 2160p/60fps archival preset with adjustable CRF and audio/container settings for NAS playback. No source overwrite or automatic deletion.
+On Windows, extract the signed portable ZIP into a writable folder, then run Shipwright.exe. Preserve the `portable` marker and `Shipwright-data` folder. Installed builds are also available. Portable copies never invoke the installed-edition updater. While the repository is private, updates require an authorized distribution endpoint.
 
-## Implementation
+1. In Media tools, point to FFmpeg and FFprobe if they are not on PATH. Both must be installed and include libx265. No media is uploaded.
+2. Import a title folder or its upscaled subfolder. The app prefers a uniquely recognized export folder and flags ambiguous files and unmatched subtitles.
+3. Review clip order, play the timeline, drag blocks, set repeats or named chapters, and choose subtitle languages. Preview directly from the original file; unsupported browsers can prepare a temporary local proxy.
+4. Save a small `.shipwright.json` project. Portable projects and settings are kept in the local data folder by default; export or import JSON anytime. The original media paths are references, not copies.
+5. Optional: detect consistent black padding across all clips and explicitly apply a crop. If samples disagree, no automatic crop is proposed.
+6. Prepare the encode job in a new output folder. Start it in Shipwright or run the generated PowerShell script / use the JSON FFmpeg arguments independently. The final output is HEVC Main10 60fps MP4, CRF configurable, with soft language-tagged subtitles and chapters. The app reports progress and checks output stream metadata.
 
-Rust + Tauri desktop shell and a lightweight timeline UI; FFmpeg/ffprobe perform media operations. Keep all source media, project files, temporary render products and credentials on the user's computer. Repository fixtures contain only generated non-personal test content.
+The timeline uses a cached small thumbnail for each source, generated on demand; cached thumbnails survive reopening the program. Original media is never overwritten or removed. Incompatible source stream layouts are rejected explicitly rather than silently losing streams or corrupting timing. After encoding, review playback before moving to archival storage.
 
-Status: initial development, not yet a packaged release.
+## Development
+
+Rust + Tauri v2, TypeScript/Vite. `npm ci`, `npm run tauri -- icon icon.svg`, then `npm run tauri -- dev`. Use `cargo test --manifest-path src-tauri/Cargo.toml` for native and synthetic generated-media validation. No personal media or project data belongs in the repo. See [release configuration](scripts/README.md).
+
+Nightly is the active development channel; Stable is not published until reviewed.
