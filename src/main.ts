@@ -142,7 +142,7 @@ function syncPreviewSubtitles(){
  if(select.dataset.languages!==optionsKey){select.dataset.languages=optionsKey;select.replaceChildren(new Option("Off","off"),...languages.map(code=>new Option(subtitleLabel(code),code)))}
  select.value=languages.includes(previewLanguage)?previewLanguage:"off";select.disabled=!c||!languages.length;syncBurnPreviewStyle();
  const language=select.value;
- const key=JSON.stringify([language,project.clips.map(clip=>[clip.path,clip.durationMs,trimStart(clip),trimEnd(clip),clip.repeats,clip.subtitles.filter(s=>s.language===language).map(s=>s.path)])]);
+ const key=JSON.stringify([!!c,language,project.clips.map(clip=>[clip.path,clip.durationMs,trimStart(clip),trimEnd(clip),clip.repeats,clip.subtitles.filter(s=>s.language===language).map(s=>s.path)])]);
  const missing=()=>{const current=project.clips[selected];return current&&!current.subtitles.some(s=>s.language===language)?`No ${subtitleLabel(language)} subtitles attached to this clip; earlier cues may continue.`:""};
  if(key===subtitleKey){if(language!=="off"&&$("previewSubtitleStatus").textContent!=="Loading subtitles…"&&!$("previewSubtitleStatus").classList.contains("error"))subtitleStatus(missing());return}
  clearPreviewSubtitles();subtitleKey=key;
