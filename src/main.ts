@@ -216,7 +216,7 @@ function choose(i:number,rep=0,offset=0,play=false){
  $("proxy").hidden=true;$("previewHint").textContent=`${c.label} · loop ${rep+1}/${c.repeats}`+(isTrimmed(c)?` · trim ${precise(trimStart(c))} – ${precise(trimEnd(c))}`:"");
  if(same){v.currentTime=Math.min(pendingSeek,v.duration);if(play)void v.play().catch(()=>{});else{delete v.dataset.autoPlay;v.pause()}}
  else{if(play)v.dataset.autoPlay="true";else delete v.dataset.autoPlay;v.src=convertFileSrc(c.path);v.load();}
- position(startOf(i)+rep*clipDuration(c)+offset*1000);render();
+ renderPreviewCue();position(startOf(i)+rep*clipDuration(c)+offset*1000);render();
 }
 function move(from:number,to:number){
  if(from<0||to<0||from===to||from>=project.clips.length||to>=project.clips.length)return;
