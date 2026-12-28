@@ -59,7 +59,7 @@ jobs:
           - { name: macos, runner: macos-latest, args: '--target universal-apple-darwin' }
     runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write
+      contents: read
     env:
       SHIPWRIGHT_VERSION: ${{ needs.plan.outputs.version }}
       SHIPWRIGHT_CHANNEL: ${{ needs.plan.outputs.channel }}
@@ -85,24 +85,7 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml
         env:
           SHIPWRIGHT_TEST_DOWNLOAD: ${{ matrix.name == 'windows' && '1' || '' }}
-      - uses: tauri-apps/tauri-action@v0
-        if: needs.plan.outputs.publish == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: v${{ needs.plan.outputs.version }}
-          releaseName: Shipwright ${{ needs.plan.outputs.version }} (${{ needs.plan.outputs.channel }})
-          generateReleaseNotes: true
-          releaseDraft: true
-          prerelease: ${{ needs.plan.outputs.prerelease }}
-          releaseCommitish: ${{ github.sha }}
-          includeUpdaterJson: true
-          updaterJsonPreferNsis: true
-          args: ${{ matrix.args }}
-      - name: Package without publishing
-        if: needs.plan.outputs.publish != 'true'
+      - name: Build locally for the single publisher
         run: npm run tauri -- build ${{ matrix.args }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -111,10 +94,8 @@ jobs:
         if: matrix.name == 'windows'
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          PUBLISH: ${{ needs.plan.outputs.publish }}
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'shipwright-portable'
@@ -126,18 +107,13 @@ jobs:
           Copy-Item -LiteralPath LICENSE -Destination (Join-Path $stage 'LICENSE.txt')
           Copy-Item -LiteralPath THIRD_PARTY_NOTICES.md -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
           New-Item -ItemType File -Path (Join-Path $stage 'portable') | Out-Null
-          Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Value 'Extract the whole ZIP into a writable folder. Shipwright-data is created beside the executable. To manually update, close Shipwright and replace Shipwright.exe only. Preserve the portable marker and data folder. Installed edition updates are not used in portable mode.'
+          Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Value 'Extract the whole ZIP into a writable folder. Shipwright-data is created beside the executable. Check for signed portable updates from the version badge. To manually update, close Shipwright and replace Shipwright.exe only. Preserve the portable marker and data folder. MSI/NSIS are not used in portable mode.'
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
           if ($env:SHIPWRIGHT_SIGNED -eq '1') {
             npm run tauri -- signer sign --app-version $env:SHIPWRIGHT_VERSION $exe
             if ($LASTEXITCODE -ne 0) { throw 'Portable EXE signing failed' }
             npm run tauri -- signer sign --app-version $env:SHIPWRIGHT_VERSION $zip
             if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP signing failed' }
-          }
-          if ($env:PUBLISH -eq 'true') {
-            if (-not (Test-Path -LiteralPath "$exe.sig") -or -not (Test-Path -LiteralPath "$zip.sig")) { throw 'Portable signatures missing' }
-            gh release upload "v$env:SHIPWRIGHT_VERSION" $exe "$exe.sig" $zip "$zip.sig" --repo $env:GITHUB_REPOSITORY
-            if ($LASTEXITCODE -ne 0) { throw 'Portable upload failed' }
           }
       - uses: actions/upload-artifact@v4
         with:
@@ -158,30 +134,51 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: v${{ needs.plan.outputs.version }}
       CHANNEL: ${{ needs.plan.outputs.channel }}
+      SHIPWRIGHT_UPDATE_PUBKEY: ${{ vars.SHIPWRIGHT_UPDATE_PUBKEY }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify all platforms have update signatures
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Shipwright-*-${{ needs.plan.outputs.version }}
+          path: platform-artifacts
+      - name: Assemble and verify one complete release
+        run: node scripts/assemble-release.mjs platform-artifacts release-output "${TAG#v}"
+      - name: Publish using a single writer
         shell: bash
         run: |
           set -euo pipefail
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern latest.json
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*portable.zip.sig' --pattern '*portable.exe.sig'
-          jq -e --arg version "${TAG#v}" '.version == $version and ([.platforms["windows-x86_64"], .platforms["linux-x86_64"], .platforms["darwin-aarch64"], .platforms["darwin-x86_64"]] | all(. != null and (.signature|length)>0))' latest.json
-          # Fill the release and updater changelog from the newest authored section.
-          awk '/^## / { if (seen++) exit } seen { print }' CHANGELOG.md > release-notes.md
-          test -s release-notes.md
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' | grep -F 'Full Changelog' > compare-link.txt || true
-          if [[ -s compare-link.txt ]]; then printf '\n' >> release-notes.md; cat compare-link.txt >> release-notes.md; fi
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
-          jq --rawfile notes release-notes.md '.notes = $notes' latest.json > latest-with-notes.json
-          mv latest-with-notes.json latest.json
-          gh release upload "$TAG" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+          # No matrix job writes to GitHub Releases or the shared manifest.
+          # One publisher owns the draft, and a rerun can resume only its exact commit.
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]')
+          existing_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null || true)
+          [[ -z "$existing_tag" || "$existing_tag" == "$GITHUB_SHA" ]] || { echo "Tag points to another commit"; exit 1; }
+          count=$(jq 'length' <<< "$matches")
+          [[ "$count" -le 1 ]] || { echo "Duplicate release drafts for $TAG; refusing to publish"; exit 1; }
+          if [[ "$count" == 0 ]]; then
+            flags=(--draft --target "$GITHUB_SHA" --title "Shipwright ${TAG#v} ($CHANNEL)" --notes-file release-output/notes.md)
+            if [[ "$CHANNEL" == nightly ]]; then flags+=(--prerelease --latest=false); fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          else
+            jq -e --arg sha "$GITHUB_SHA" '.[0].draft and .[0].target_commitish == $sha' <<< "$matches"
+          fi
+          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -sr --arg tag "$TAG" '[.[][] | select(.tag_name == $tag and .draft)] | if length==1 then .[0].id else error("Expected one draft") end')
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-output/notes.md
+          rm release-output/notes.md
+          gh release upload "$TAG" release-output/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" > release-assets.json
+          node scripts/verify-release-assets.mjs release-output release-assets.json
           if [[ "$CHANNEL" == stable ]]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
           else
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
             if ! gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               gh release create nightly --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "Nightly updater feed" --notes "Current verified nightly updater manifest."
             fi
-            gh release upload nightly latest.json --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload nightly release-output/latest.json --clobber --repo "$GITHUB_REPOSITORY"
           fi
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]

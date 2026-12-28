@@ -1,5 +1,10 @@
 # Changelog
 
+## Nightly – reliable release publishing
+
+- Build Windows, Linux and macOS in parallel but publish through a single release writer. Merge all platform entries into one updater manifest, verify signed artifact bytes and version-bound names, and reject missing or duplicate assets before publication.
+- This is a release-pipeline fix and the next signed portable update target for testing the in-place 0.1.7 updater.
+
 ## Nightly – signed portable updates and changelog
 
 - Left-click the installed version badge to open the complete release history; right-click to check for updates. Show installed/newer builds and filter from the installed release.
