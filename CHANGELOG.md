@@ -1,5 +1,14 @@
 # Changelog
 
+## Nightly – first-run media import
+
+- Check media tools at startup; clearly flag missing executables and display import progress and errors beside the timeline. Detect tools on PATH or beside the portable app, and match sibling executables when chosen.
+- Import individual or multiple video files through the picker or native file drop. Report skipped files.
+- Move any clip to the top, drag-reorder timeline and order list, show cached thumbnails in both, and switch between list and grid.
+- Windows x64 can download its own pinned and SHA-256-verified FFmpeg/FFprobe, verify libx265 and retain the tools in the portable data directory. Media tools are under Settings.
+- Project-wide grouped video metadata reveals mixed resolution, codec, nominal frame rate and pixel format at a glance.
+- Fix window-close permission, with Save, Discard and Cancel for unsaved changes, preserving active-job safety.
+
 ## Nightly – stable media identities
 
 - Save SHA-256 references for every source video and attached subtitle, with streamed hashing, progress, cancellation and cached identities for unchanged files. Existing projects gain hashes on the next successful save; previously identified missing files retain their reference for later relinking.

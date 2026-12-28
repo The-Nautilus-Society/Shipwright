@@ -2,8 +2,9 @@ mod project;
 mod media;
 mod encoding;
 mod identity;
+mod tools;
 use project::{Project, ExportJob};
-use std::{fs, path::Path};
+use std::{fs, path::{Path,PathBuf}};
 use tauri::{AppHandle, Emitter, Manager, State};
 use media::MediaState;
 
@@ -11,10 +12,51 @@ fn approve(app: &AppHandle, path: &Path) -> Result<(), String> {
     app.asset_protocol_scope().allow_file(path).map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn import_clips(app: AppHandle, path: String, ffprobe: String) -> Result<project::ImportReport, String> {
-    let report = tauri::async_runtime::spawn_blocking(move || project::import_dir(Path::new(&path), &ffprobe)).await.map_err(|e| e.to_string())??;
+async fn import_clips(app: AppHandle, paths: Vec<String>, ffprobe: String) -> Result<project::ImportReport, String> {
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let paths:Vec<PathBuf>=paths.into_iter().map(PathBuf::from).collect();
+        if paths.len()==1 && paths[0].is_dir(){project::import_dir(&paths[0],&ffprobe)}
+        else{project::import_files(paths,&ffprobe)}
+    }).await.map_err(|e| e.to_string())??;
     for clip in &report.clips { approve(&app, Path::new(&clip.path))?; }
     Ok(report)
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all="camelCase")]
+struct ToolStatus { ffmpeg:String, ffprobe:String, ffmpeg_ok:bool, ffprobe_ok:bool, can_download:bool }
+fn tool_path(data:&Path, requested:&str, other:&str, name:&str)->(String,bool){
+    let binary=if cfg!(windows){format!("{name}.exe")}else{name.into()};
+    let mut candidates=Vec::new();
+    if !requested.trim().is_empty(){candidates.push(requested.trim().to_owned());}
+    else{
+        if let Some(dir)=Path::new(other).parent().filter(|p|p.is_absolute()){candidates.push(dir.join(&binary).to_string_lossy().into_owned());}
+        let managed=tools::managed_bin(data).join(&binary);if managed.is_file(){candidates.push(managed.to_string_lossy().into_owned());}
+        if let Ok(exe)=std::env::current_exe(){if let Some(dir)=exe.parent(){
+            for sub in ["","bin","tools"]{let p=dir.join(sub).join(&binary);if p.is_file(){candidates.push(p.to_string_lossy().into_owned());}}
+        }}
+        candidates.push(binary);
+    }
+    for candidate in &candidates{
+        if media::command(candidate).arg("-version").output().is_ok_and(|o|o.status.success()){return (candidate.clone(),true);}
+    }
+    (requested.to_owned(),false)
+}
+#[tauri::command]
+async fn check_tools(state:State<'_,MediaState>,ffmpeg:String,ffprobe:String)->Result<ToolStatus,String>{
+    let data=state.data.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let (ffmpeg,ffmpeg_ok)=tool_path(&data,&ffmpeg,&ffprobe,"ffmpeg");
+        let (ffprobe,ffprobe_ok)=tool_path(&data,&ffprobe,&ffmpeg,"ffprobe");
+        ToolStatus{ffmpeg,ffprobe,ffmpeg_ok,ffprobe_ok,can_download:tools::supported()}
+    }).await.map_err(|e|e.to_string())
+}
+#[tauri::command]
+async fn download_media_tools(app:AppHandle,state:State<'_,MediaState>)->Result<ToolStatus,String>{
+    let data=state.data.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let bin=tools::install(&data,|message|{let _=app.emit("media-tools-progress",message);})?;
+        Ok(ToolStatus{ffmpeg:bin.join("ffmpeg.exe").to_string_lossy().into_owned(),ffprobe:bin.join("ffprobe.exe").to_string_lossy().into_owned(),ffmpeg_ok:true,ffprobe_ok:true,can_download:tools::supported()})
+    }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn save_project(app:AppHandle,state:State<'_,identity::SaveState>,path:String,mut project:Project)->Result<Project,String>{
@@ -95,6 +137,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![import_clips, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![import_clips, check_tools, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }

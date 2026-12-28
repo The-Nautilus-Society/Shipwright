@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getVersion } from "@tauri-apps/api/app";
 import { open, save, ask } from "@tauri-apps/plugin-dialog";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -14,31 +15,38 @@ type Clip = {path:string;label:string;durationMs:number;repeats:number;chapter:b
 type Crop = {width:number;height:number;x:number;y:number};
 type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null};
 type ExportJob = {directory:string;args:string[];durationMs:number;languages:string[]};
-type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:string[]};
+type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:string[];errors:string[]};
+type ToolStatus = {ffmpeg:string;ffprobe:string;ffmpegOk:boolean;ffprobeOk:boolean;canDownload:boolean};
 type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string};
 const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null});
-let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, drag=-1, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
-let saving=false;
+let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
+let saving=false, downloadingTools=false, closing=false;
 let observer:IntersectionObserver|null=null;
 const thumbnails=new Map<string,string>();
+const pendingThumbs=new Map<string,Promise<string>>();
+let gridView=localStorage.getItem("orderView")==="grid";
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const root=$<HTMLDivElement>("app");
 root.innerHTML=`
 <header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression</small></div></div><div class="actions">
-<button id="new">New</button><button id="import">Import folder</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="export" class="primary">Prepare encode</button></div></header>
+<button id="new">New</button><button id="import">Import folder</button><button id="importFiles">Import files</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="export" class="primary">Prepare encode</button><button id="settings">Settings</button></div></header>
 <main><section class="workspace"><div class="sectionHead"><h2 id="projectTitle">Untitled project</h2><span id="summary">0 clips</span></div>
 <div class="row wrap"><label class="field grow">Project name<input id="name"/></label><label class="field">Recent projects<select id="recent"><option value="">Choose…</option></select></label></div>
-<details class="tools"><summary>Media tools</summary><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label></details>
+<div class="row wrap"><span id="toolState" class="hint">Checking media tools…</span><button id="configureTools" hidden>Configure media tools</button></div>
+<details id="projectMedia" class="tools" open><summary id="mediaSummary">Project media overview</summary><div id="mediaGroups"></div></details>
+<div id="importStatus" class="importStatus" role="status">Import a folder, select files, or drop videos here.</div>
 <div class="preview"><video id="video" controls preload="metadata"></video><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button></div></div>
 <div class="sectionHead"><h2>Timeline</h2><span id="runtime">00:00:00</span></div>
 <div class="row timelineControls"><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><input id="playhead" aria-label="Timeline position" type="range" min="0" max="1" value="0" step="100"><span id="position">00:00:00</span></div>
-<p class="hint">Drag blocks into order; right-click to repeat or remove. Original media is not modified.</p><div id="timeline" class="timeline"></div>
-<div id="list" class="list"></div></section><aside><h2>Selected clip</h2><div id="clipPanel">No clip selected.</div><hr><h2>Export settings</h2><label class="field">Quality (CRF)<input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"><option>fast</option><option>medium</option><option selected>slow</option><option>slower</option></select></label><p class="hint">HEVC Main10 · 60fps · source dimensions · AAC · MP4 · one final encode</p>
+<p class="hint">Drop videos anywhere to import. Drag timeline blocks to reorder; right-click to repeat or remove. Original media is not modified.</p><div id="timeline" class="timeline"></div>
+<div class="sectionHead"><h2>Clip order</h2><button id="orderView">Grid view</button></div><div id="list" class="list"></div></section><aside><h2>Selected clip</h2><div id="clipPanel">No clip selected.</div><hr><h2>Export settings</h2><label class="field">Quality (CRF)<input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"><option>fast</option><option>medium</option><option selected>slow</option><option>slower</option></select></label><p class="hint">HEVC Main10 · 60fps · source dimensions · AAC · MP4 · one final encode</p>
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
 <hr><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
 <hr><h2>Updates</h2><p id="version">Development</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></aside></main>
+<dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables.</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section></dialog>
+<dialog id="unsavedDialog"><h2>Save project changes?</h2><p>Your timeline has unsaved changes.</p><form method="dialog" class="row wrap"><button value="save" class="primary" autofocus>Save</button><button value="discard">Discard</button><button value="cancel">Cancel</button></form></dialog>
 <dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
-<div id="menu" class="menu" hidden><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="omit">Remove clip</button></div>`;
+<div id="menu" class="menu" hidden><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="omit">Remove clip</button></div>`;
 const fmt=(ms:number)=>{const s=Math.floor(Math.max(0,ms)/1000);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":")};
 const ffmpeg=()=>$<HTMLInputElement>("ffmpeg").value;
 const ffprobe=()=>$<HTMLInputElement>("ffprobe").value;
@@ -76,36 +84,68 @@ function text(tag:string,value:string){const e=document.createElement(tag);e.tex
 function field(label:string,control:HTMLElement){const l=document.createElement("label");l.className="field";l.append(text("span",label),control);return l}
 function thumbnail(c:Clip,img:HTMLImageElement){
  const cached=thumbnails.get(c.path);if(cached){img.src=cached;return;}
- void invoke<string>("clip_thumbnail",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()}).then(path=>{
-  const src=convertFileSrc(path);thumbnails.set(c.path,src);if(img.isConnected)img.src=src;
- }).catch(()=>{if(img.isConnected)img.hidden=true});
+ let pending=pendingThumbs.get(c.path);
+ if(!pending){pending=invoke<string>("clip_thumbnail",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()}).then(path=>{
+  const src=convertFileSrc(path);thumbnails.set(c.path,src);return src;
+ }).finally(()=>pendingThumbs.delete(c.path));pendingThumbs.set(c.path,pending);}
+ void pending.then(src=>{if(img.isConnected)img.src=src}).catch(()=>{if(img.isConnected)img.hidden=true});
+}
+function reorderPointer(el:HTMLElement,i:number,selector:string,canStart:(e:PointerEvent)=>boolean=()=>true){
+ let moved=false;
+ el.onpointerdown=e=>{if(e.button!==0||!canStart(e))return;moved=false;const x=e.clientX,y=e.clientY;el.setPointerCapture(e.pointerId);
+  el.onpointermove=ev=>{if(Math.hypot(ev.clientX-x,ev.clientY-y)>6){moved=true;el.classList.add("dragging")}};
+  el.onpointerup=ev=>{el.classList.remove("dragging");el.onpointermove=null;el.onpointerup=null;
+   if(moved){const target=document.elementFromPoint(ev.clientX,ev.clientY)?.closest<HTMLElement>(selector);if(target)move(i,Number(target.dataset.index));}};
+  el.onpointercancel=()=>{el.classList.remove("dragging");el.onpointermove=null;el.onpointerup=null;moved=false};
+ };
+ return ()=>{const wasMoved=moved;moved=false;return wasMoved}
+}
+function videoDescription(c:Clip){
+ const v=c.streams.find(s=>s.codecType==="video");if(!v)return "Unknown video stream";
+ const [n,d]=v.rFrameRate?.split("/").map(Number)??[];
+ const fps=n>0&&d>0?Number((n/d).toFixed(3))+" fps nominal":v.rFrameRate??"Unknown frame rate";
+ const depth=v.pixFmt?.match(/p(9|10|12|14|16)(?:le|be)?$/)?.[1]??(v.pixFmt&&/^yuvj?\d{3}p$/.test(v.pixFmt)?"8":null);
+ return `${v.width??"?"}×${v.height??"?"} · ${v.codecName||"Unknown codec"} · ${fps} · ${depth?depth+"-bit · ":""}${v.pixFmt??"Unknown pixel format"}`;
+}
+function renderMediaGroups(){
+ const groups=new Map<string,number>();for(const c of project.clips){const key=videoDescription(c);groups.set(key,(groups.get(key)??0)+1)}
+ const total=project.clips.length,container=$("mediaGroups");container.replaceChildren();
+ $("mediaSummary").textContent=total?`Project media overview · ${groups.size===1?`${total}/${total} matching`:`${groups.size} different video formats`}`:"Project media overview · no clips";
+ $("mediaSummary").classList.toggle("error",groups.size>1);
+ for(const [desc,count] of [...groups].sort((a,b)=>b[1]-a[1])){
+  const row=document.createElement("div");row.className="row mediaGroup";row.append(text("strong",`${count}/${total}`),text("span",desc));container.append(row)
+ }
+ if(groups.size>1)container.append(text("p","Review mismatches before preparing the final encode."));
 }
 function render(){
  $("projectTitle").textContent=project.name+(dirty?" *":"");
- const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;$("runtime").textContent=fmt(total);
+ renderMediaGroups();const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;$("runtime").textContent=fmt(total);
  $<HTMLInputElement>("playhead").max=String(Math.max(total,1));
  $("playTimeline").textContent=timelinePlaying?"⏸ Pause timeline":"▶ Play timeline";
  const tl=$("timeline"),list=$("list"),scroll=tl.scrollLeft;
- observer?.disconnect();tl.replaceChildren();list.replaceChildren();
- observer=new IntersectionObserver(entries=>{for(const e of entries){if(e.isIntersecting){const img=e.target as HTMLImageElement;observer?.unobserve(img);const c=project.clips[Number(img.dataset.index)];if(c)thumbnail(c,img)}}},{root:tl,rootMargin:"120px"});
+ observer?.disconnect();tl.replaceChildren();list.replaceChildren();list.classList.toggle("gridView",gridView);$("orderView").textContent=gridView?"List view":"Grid view";
+ observer=new IntersectionObserver(entries=>{for(const e of entries){if(e.isIntersecting){const img=e.target as HTMLImageElement;observer?.unobserve(img);const c=project.clips[Number(img.dataset.index)];if(c)thumbnail(c,img)}}},{rootMargin:"120px"});
  project.clips.forEach((c,i)=>{
-  const block=button("",()=>{timelinePlaying=false;choose(i)});block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(112,Math.min(480,c.durationMs*c.repeats/1000*4))}px`;block.title=`${fmt(c.durationMs*c.repeats)}`;block.draggable=true;
-  const img=document.createElement("img");img.alt="";img.className="thumb";img.dataset.index=String(i);img.loading="lazy";
+  const block=button("",()=>{if(wasMoved())return;timelinePlaying=false;choose(i)});const wasMoved=reorderPointer(block,i,".block");block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(112,Math.min(480,c.durationMs*c.repeats/1000*4))}px`;block.title=`${fmt(c.durationMs*c.repeats)}`;block.dataset.index=String(i);
+  const img=document.createElement("img");img.alt="";img.className="thumb";img.dataset.index=String(i);img.loading="lazy";img.draggable=false;
   const name=text("span",c.label),info=text("small",`${fmt(c.durationMs)} ×${c.repeats}${c.chapter?" · chapter":""}`);
   block.append(img,name,info);
-  block.ondragstart=e=>{drag=i;e.dataTransfer?.setData("text/plain",String(i));if(e.dataTransfer)e.dataTransfer.effectAllowed="move"};
-  block.ondragend=()=>drag=-1;
-  block.ondragover=e=>e.preventDefault();block.ondrop=e=>{e.preventDefault();move(drag,i);drag=-1};
-  block.oncontextmenu=e=>{e.preventDefault();menuIndex=i;const menu=$("menu");menu.hidden=false;menu.style.left=Math.max(0,Math.min(e.clientX,window.innerWidth-160))+"px";menu.style.top=Math.max(0,Math.min(e.clientY,window.innerHeight-112))+"px"};
+  block.oncontextmenu=e=>{e.preventDefault();menuIndex=i;const menu=$("menu");menu.hidden=false;menu.style.left=Math.max(0,Math.min(e.clientX,window.innerWidth-160))+"px";menu.style.top=Math.max(0,Math.min(e.clientY,window.innerHeight-145))+"px"};
   tl.append(block);observer?.observe(img);
-  const row=document.createElement("div");row.className="row"+(selected===i?" selected":"");
-  row.append(button(String(i+1),()=>{timelinePlaying=false;choose(i)}),text("span",c.label),text("small",`${fmt(c.durationMs)} ×${c.repeats} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`),button("↑",()=>move(i,i-1)),button("↓",()=>move(i,i+1)));list.append(row);
+  const row=document.createElement("div");row.className="row clipRow"+(selected===i?" selected":"");row.dataset.index=String(i);
+  const rowMoved=reorderPointer(row,i,".clipRow",e=>!(e.target as HTMLElement).closest("button"));
+  row.onclick=e=>{if((e.target as HTMLElement).closest("button")||rowMoved())return;timelinePlaying=false;choose(i)};
+  const thumb=document.createElement("img");thumb.alt="";thumb.className="orderThumb";thumb.draggable=false;thumb.dataset.index=String(i);
+  const nameCell=text("span",c.label);const controls=document.createElement("div");controls.className="row orderControls";
+  const top=button("⇈",()=>move(i,0));top.title="Move to top";top.disabled=i===0;
+  controls.append(top,button("↑",()=>move(i,i-1)),button("↓",()=>move(i,i+1)));
+  row.append(button(String(i+1),()=>{timelinePlaying=false;choose(i)}),thumb,nameCell,text("small",`${fmt(c.durationMs)} ×${c.repeats} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`),controls);list.append(row);observer?.observe(thumb);
  });tl.scrollLeft=scroll;
  const pane=$("clipPanel");pane.replaceChildren();const c=project.clips[selected];
  if(!c){pane.textContent="No clip selected.";return}
  pane.append(text("p",c.path));
  const identity=document.createElement("details");identity.append(text("summary","Media identity"),text("p",c.sha256?"SHA-256: "+c.sha256:"SHA-256 will be calculated on first save."));pane.append(identity);
- const v=c.streams.find(s=>s.codecType==="video");if(v)pane.append(text("small",`${v.width??"?"}×${v.height??"?"} · ${v.codecName} · ${v.rFrameRate??"unknown"} fps · ${v.pixFmt??""}`));
+ const v=c.streams.find(s=>s.codecType==="video");if(v)pane.append(text("small",videoDescription(c)));
  const label=document.createElement("input");label.value=c.label;label.onchange=()=>{c.label=label.value;change()};pane.append(field("Clip label / chapter name",label));
  const count=document.createElement("input");count.type="number";count.min="1";count.max="100";count.value=String(c.repeats);count.onchange=()=>{c.repeats=Math.min(100,Math.max(1,Math.floor(Number(count.value)||1)));repetition=Math.min(repetition,c.repeats-1);change()};pane.append(field("Repeat count",count));
  const chapter=document.createElement("input");chapter.type="checkbox";chapter.checked=c.chapter;chapter.onchange=()=>{c.chapter=chapter.checked;change()};pane.append(field("Create chapter",chapter));
@@ -128,17 +168,77 @@ async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  finally{saving=false;modal.close();}
 
 }
-async function canDiscard(){return !dirty||await ask("Discard unsaved project changes?")}
+async function canDiscard(){
+ if(!dirty)return true;
+ const modal=$<HTMLDialogElement>("unsavedDialog");
+ if(modal.open)return false;
+ modal.returnValue="cancel";modal.showModal();
+ const decision=await new Promise<string>(resolve=>modal.addEventListener("close",()=>resolve(modal.returnValue),{once:true}));
+ return decision==="discard"||decision==="save"&&await saveProject();
+}
 async function load(path:string){if(!await canDiscard())return;const p=await invoke<Project>("load_project",{path});project=p;projectPath=path;dirty=false;resetPreview();thumbnails.clear();syncFields();remember(path);render();status("Project opened.")}
 $("new").onclick=()=>void run(async()=>{if(!await canDiscard())return;project=fresh();projectPath=null;dirty=false;resetPreview();thumbnails.clear();syncFields();render();status("New project.")});
-$("import").onclick=()=>void run(async()=>{const path=await open({directory:true});if(typeof path!=="string")return;
- const b=$<HTMLButtonElement>("import");b.disabled=true;status("Inspecting media and subtitles…");
- try{const report=await invoke<ImportReport>("import_clips",{path,ffprobe:ffprobe()});const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:"base"});const order=(c:Clip)=>/^op(?:_|$)/i.test(c.label)?-1:/^end\d*/i.test(c.label)?1:0;
- const clips=report.clips.filter(c=>!project.clips.some(existing=>existing.path===c.path)).sort((a,b)=>order(a)-order(b)||collator.compare(a.label,b.label));project.clips.push(...clips);if(project.name==="Untitled project")project.name=path.split(/[\\/]/).at(-1)??project.name;syncFields();change();status(`Imported ${clips.length} clips from ${report.sourceDirectory}. Review order before export.${report.unmatchedSubtitles.length?"\nUnmatched subtitles (review or attach manually):\n"+report.unmatchedSubtitles.map(p=>p.split(/[\\/]/).at(-1)).join("\n"):""}`)}finally{b.disabled=false}});
-for(const [fieldId,buttonId] of [["ffprobe","chooseProbe"],["ffmpeg","chooseFfmpeg"]] as const){
- const f=$<HTMLInputElement>(fieldId);f.value=localStorage.getItem(fieldId)??"";f.onchange=()=>localStorage.setItem(fieldId,f.value);
- $(buttonId).onclick=()=>void run(async()=>{const p=await open();if(typeof p==="string"){f.value=p;localStorage.setItem(fieldId,p);if(fieldId==="ffprobe"&&!ffmpeg()){const target=p.replace(/ffprobe(\.exe)?$/i,"ffmpeg$1");if(target!==p){$<HTMLInputElement>("ffmpeg").value=target;localStorage.setItem("ffmpeg",target)}}}});
+let importing=false;
+function importMessage(message:string,error=false){const el=$("importStatus");el.textContent=message;el.classList.toggle("error",error)}
+async function checkTools():Promise<ToolStatus>{
+ const result=await invoke<ToolStatus>("check_tools",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});
+ if(!ffmpeg()&&result.ffmpegOk)$<HTMLInputElement>("ffmpeg").value=result.ffmpeg;
+ if(!ffprobe()&&result.ffprobeOk)$<HTMLInputElement>("ffprobe").value=result.ffprobe;
+ const missing=[!result.ffprobeOk?"FFprobe":null,!result.ffmpegOk?"FFmpeg":null].filter(Boolean);
+ const message=missing.length?"Media tools: missing "+missing.join(" and "):"Media tools: ready";
+ $("toolState").textContent=message;$("settingsToolState").textContent=message;
+ $("toolState").classList.toggle("error",missing.length>0);
+ $("configureTools").hidden=missing.length===0;
+ $("settingsToolState").classList.toggle("error",missing.length>0);
+ $("downloadTools").hidden=!result.canDownload||missing.length===0;
+ return result;
 }
+async function importPaths(paths:string[]){
+ if(!paths.length||importing)return;
+ importing=true;for(const id of ["import","importFiles"])$<HTMLButtonElement>(id).disabled=true;
+ importMessage("Checking media tools…");
+ try{
+  if(!(await checkTools()).ffprobeOk)throw Error("FFprobe was not found. Select its executable in Media tools, then retry import.");
+  importMessage("Inspecting media and matching subtitles…");
+  const report=await invoke<ImportReport>("import_clips",{paths,ffprobe:ffprobe()});
+  const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:"base"});const order=(c:Clip)=>/^op(?:_|$)/i.test(c.label)?-1:/^end\d*/i.test(c.label)?1:0;
+  const clips=report.clips.filter(c=>!project.clips.some(existing=>existing.path===c.path)).sort((a,b)=>order(a)-order(b)||collator.compare(a.label,b.label));
+  project.clips.push(...clips);if(project.name==="Untitled project")project.name=report.sourceDirectory.split(/[\\/]/).at(-1)??project.name;
+  if(clips.length){syncFields();change();if(selected<0)choose(0);}
+  const details=[report.errors?.length?"Skipped files:\n"+report.errors.join("\n"):"",report.unmatchedSubtitles.length?"Unmatched subtitles (review or attach manually):\n"+report.unmatchedSubtitles.map(p=>p.split(/[\\/]/).at(-1)).join("\n"):""].filter(Boolean);
+  importMessage(`Imported ${clips.length} clips · ${report.clips.length-clips.length} already in timeline. Review order before export.`+(details.length?"\n"+details.join("\n"):""),!!report.errors?.length);
+ }catch(e){importMessage(String(e),true)}
+ finally{importing=false;for(const id of ["import","importFiles"])$<HTMLButtonElement>(id).disabled=false}
+}
+$("import").onclick=()=>void run(async()=>{const p=await open({directory:true});if(typeof p==="string")await importPaths([p])});
+$("importFiles").onclick=()=>void run(async()=>{const p=await open({multiple:true,filters:[{name:"Video files",extensions:["mp4","mkv","mov","avi","wmv","mpg","mpeg","m4v","webm"]}]});if(p)await importPaths(Array.isArray(p)?p:[p])});
+void getCurrentWebview().onDragDropEvent(({payload})=>{
+ if(payload.type==="enter"||payload.type==="over")$("importStatus").classList.add("dropActive");
+ else{$("importStatus").classList.remove("dropActive");if(payload.type==="drop")void importPaths(payload.paths)}
+}).catch(e=>importMessage("File dropping unavailable: "+e,true));
+for(const [fieldId,buttonId] of [["ffprobe","chooseProbe"],["ffmpeg","chooseFfmpeg"]] as const){
+ const f=$<HTMLInputElement>(fieldId);f.value=localStorage.getItem(fieldId)??"";f.onchange=()=>{localStorage.setItem(fieldId,f.value);void checkTools().catch(e=>importMessage(String(e),true))};
+ $(buttonId).onclick=()=>void run(async()=>{const p=await open();if(typeof p==="string"){f.value=p;localStorage.setItem(fieldId,p);
+  const otherId=fieldId==="ffprobe"?"ffmpeg":"ffprobe",other=$<HTMLInputElement>(otherId);
+  if(!other.value){const target=p.replace(new RegExp(fieldId+"(\\.exe)?$","i"),otherId+"$1");if(target!==p){other.value=target;localStorage.setItem(otherId,target)}}
+  await checkTools();
+ }});
+}
+$("downloadTools").onclick=()=>void run(async()=>{
+ if(downloadingTools)return;downloadingTools=true;const b=$<HTMLButtonElement>("downloadTools");b.disabled=true;
+ $("downloadStatus").textContent="Downloading verified FFmpeg package (114 MiB)…";
+ try{const r=await invoke<ToolStatus>("download_media_tools");
+  for(const id of ["ffmpeg","ffprobe"] as const){$<HTMLInputElement>(id).value=r[id];localStorage.setItem(id,r[id])}
+  await checkTools();$("downloadStatus").textContent="FFmpeg and FFprobe are ready. Retry import.";
+ }catch(e){$("downloadStatus").textContent=String(e)}
+ finally{b.disabled=false;downloadingTools=false}
+});
+void listen<string>("media-tools-progress",({payload})=>{$("downloadStatus").textContent=payload});
+function openSettings(){const dialog=$<HTMLDialogElement>("settingsDialog");if(!dialog.open)dialog.showModal()}
+$("settings").onclick=openSettings;$("configureTools").onclick=openSettings;
+$("closeSettings").onclick=()=>$<HTMLDialogElement>("settingsDialog").close();
+$("checkTools").onclick=()=>void checkTools().catch(e=>importMessage(String(e),true));
+void checkTools().catch(e=>importMessage("Could not check media tools: "+e,true));
 const saveProgress=$<HTMLDialogElement>("saveProgress");
 async function cancelSave(){if(!saving)return;$<HTMLButtonElement>("cancelSave").disabled=true;$("saveProgressText").textContent="Cancelling…";await invoke("cancel_project_save")}
 $("cancelSave").onclick=()=>void run(cancelSave);
@@ -152,6 +252,7 @@ $("save").onclick=()=>void run(async()=>{await saveProject()});
 $("saveAs").onclick=()=>void run(async()=>{await saveProject(true)});
 $("open").onclick=()=>void run(async()=>{const p=await open({filters:[{name:"Shipwright project",extensions:["json"]}]});if(typeof p==="string")await load(p)});
 $<HTMLSelectElement>("recent").onchange=e=>{const path=(e.target as HTMLSelectElement).value;if(path)void run(()=>load(path))};
+$("orderView").onclick=()=>{gridView=!gridView;localStorage.setItem("orderView",gridView?"grid":"list");render()};
 $("repeatLoops").onclick=()=>void run(async()=>{const loops=project.clips.filter(c=>/loop/i.test(c.label));if(!loops.length){status("No named loop clips found.");return}if(await ask(`Set ${loops.length} clips with 'loop' in their filename to two repetitions?`)){for(const c of loops)c.repeats=2;change()}});
 $("export").onclick=()=>void run(async()=>{if(activeJob)throw Error("An encode is running");const directory=await open({directory:true});if(typeof directory!=="string")return;const b=$<HTMLButtonElement>("export");b.disabled=true;status("Validating clip metadata and preparing the job…");try{const job=await invoke<ExportJob>("export_job",{project,directory,ffprobe:ffprobe()});exported=true;$<HTMLButtonElement>("encode").disabled=false;status(`Prepared ${job.directory}\nDuration: ${fmt(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`)}finally{b.disabled=false}});
 $("encode").onclick=()=>void run(async()=>{if(!exported||activeJob)return;if(!await ask("Start the HEVC encode? FFmpeg may use substantial CPU and disk space."))return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
@@ -166,6 +267,7 @@ $("cropClear").onclick=()=>{project.crop=null;setCropFields(null);change()};
 function menuAction(action:(index:number)=>void){if(menuIndex>=0)action(menuIndex);menuIndex=-1;$("menu").hidden=true}
 $("loop").onclick=()=>menuAction(i=>{const c=project.clips[i];c.repeats=Math.min(100,c.repeats+1);change()});
 $("unloop").onclick=()=>menuAction(i=>{const c=project.clips[i];c.repeats=Math.max(1,c.repeats-1);change()});
+$("top").onclick=()=>menuAction(i=>move(i,0));
 $("omit").onclick=()=>menuAction(i=>{project.clips.splice(i,1);resetPreview();change()});
 document.addEventListener("pointerdown",e=>{if(!$("menu").contains(e.target as Node))$("menu").hidden=true});document.addEventListener("keydown",e=>{if(e.key==="Escape")$("menu").hidden=true});
 $("timeline").onscroll=()=>{$("menu").hidden=true};
@@ -176,7 +278,15 @@ video().ontimeupdate=()=>{if(selected>=0){const c=project.clips[selected];if(c)p
 video().onended=()=>{if(!timelinePlaying||selected<0)return;const c=project.clips[selected];if(repetition+1<c.repeats)choose(selected,repetition+1,0,true);else if(selected+1<project.clips.length)choose(selected+1,0,0,true);else{timelinePlaying=false;position(duration());render()}};
 video().onerror=()=>{if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
 $("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=0;video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});
-void getCurrentWindow().onCloseRequested(async e=>{if(saving){e.preventDefault();return}if(activeJob){e.preventDefault();status("An encode is running. Cancel it or let it finish before closing.");return}if(dirty){e.preventDefault();if(await ask("Discard unsaved project changes?")){dirty=false;await getCurrentWindow().close()}}});
+void getCurrentWindow().onCloseRequested(async e=>{
+ if(saving||importing||downloadingTools||activeJob||closing){
+  e.preventDefault();if(!closing){const message="Finish the current save, import, tool setup or encode before closing.";status(message);importMessage(message,true)}return
+ }
+ if(dirty){e.preventDefault();closing=true;
+  try{if(await canDiscard()){await getCurrentWindow().destroy();dirty=false}}
+  catch(err){importMessage(String(err),true)}finally{closing=false}
+ }
+}).catch(e=>importMessage("Window close handler: "+e,true));
 void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");$("version").textContent=`${version} · ${channel}${portable?" · portable":""}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
 $("check").onclick=()=>void run(async()=>{try{update=await check();$("changes").textContent=update?`Version ${update.version}\n${update.body??""}`:"Up to date.";$("install").hidden=!update||portable;if(update&&portable)$("changes").textContent+="\nDownload the signed portable ZIP from the release page."}catch(e){$("changes").textContent=`Update check unavailable. Private GitHub releases require authorized distribution.\n${e}`}});
 $("install").onclick=()=>void run(async()=>{if(!update||portable||activeJob)return;if(dirty&&!await saveProject())return;if(!await ask(`Install signed version ${update.version} and restart?`))return;await update.downloadAndInstall(e=>{if(e.event==="Started")status("Downloading update…");if(e.event==="Finished")status("Verified download; installing…")});await relaunch()});

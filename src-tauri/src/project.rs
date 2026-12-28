@@ -106,7 +106,7 @@ pub(crate) fn probe(path: &Path, ffprobe: &str) -> Result<(u64,Vec<Stream>)> {
     let mut cmd = Command::new(if ffprobe.trim().is_empty() { "ffprobe" } else { ffprobe });
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
     let output = cmd.args(["-v","error","-show_entries","format=duration:stream=codec_type,codec_name,width,height,pix_fmt,time_base,r_frame_rate,sample_rate,channels","-of","json"]).arg(path).output().map_err(|e| format!("Cannot start ffprobe: {e}"))?;
-    if !output.status.success() { return Err(format!("ffprobe could not inspect {}", path.display())); }
+    if !output.status.success() { return Err(format!("ffprobe could not inspect {}: {}", path.display(), String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>())); }
     let p: Probe = serde_json::from_slice(&output.stdout).map_err(err)?;
     let secs = p.format.duration.and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite() && *s>0.0 && *s<1e9).ok_or("Unknown clip duration")?;
     let streams:Vec<_> = p.streams.into_iter().map(|s| Stream { codec_type:s.codec_type.unwrap_or_default(),codec_name:s.codec_name.unwrap_or_default(),width:s.width,height:s.height,pix_fmt:s.pix_fmt,time_base:s.time_base,r_frame_rate:s.r_frame_rate,sample_rate:s.sample_rate,channels:s.channels }).collect();
@@ -115,7 +115,7 @@ pub(crate) fn probe(path: &Path, ffprobe: &str) -> Result<(u64,Vec<Stream>)> {
 }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct ImportReport { pub clips:Vec<Clip>, pub source_directory:String, pub unmatched_subtitles:Vec<String> }
+pub struct ImportReport { pub clips:Vec<Clip>, pub source_directory:String, pub unmatched_subtitles:Vec<String>, pub errors:Vec<String> }
 fn direct_files(dir:&Path)->Result<Vec<PathBuf>>{
     Ok(fs::read_dir(dir).map_err(err)?.collect::<std::io::Result<Vec<_>>>().map_err(err)?.into_iter().map(|e|e.path()).filter(|p|p.is_file()).collect())
 }
@@ -140,9 +140,25 @@ pub fn import_dir(dir:&Path,ffprobe:&str)->Result<ImportReport>{
     let media_dir=candidates.first().map(PathBuf::as_path).unwrap_or(dir);
     let mut files=direct_files(media_dir)?;
     files.sort_by_key(|p|file_name(p).to_ascii_lowercase());
-    let mut subs:Vec<_>=files.iter().filter(|p|p.extension().is_some_and(|e|e.eq_ignore_ascii_case("srt"))).cloned().collect();
-    // A selected export folder may have the SRT tracks under Original.
-    // Only inspect that immediate sibling, not all source footage.
+    let subs=folder_subtitles(media_dir)?;
+    let mut clip_files:BTreeMap<String,Vec<PathBuf>>=BTreeMap::new();
+    for path in files.into_iter().filter(|p|video_file(p)){
+        clip_files.entry(clean_stem(&file_name(&path))).or_default().push(path);
+    }
+    let mut selected=Vec::new();
+    for (stem,choices) in clip_files{
+        // A recognized Topaz export suffix wins over the original.
+        let exports:Vec<_>=choices.iter().filter(|p|file_name(p).to_ascii_lowercase()!=stem).collect();
+        let p=match (choices.len(),exports.len()){
+            (1,_)=>&choices[0],(_,1)=>exports[0],
+            _=>return Err(format!("Several clips have the same base name ({stem}); select an unambiguous upscaled folder.")),
+        };
+        selected.push(p.clone());
+    }
+    assemble_import(selected,subs,media_dir.to_string_lossy().into_owned(),ffprobe)
+}
+fn folder_subtitles(media_dir:&Path)->Result<Vec<PathBuf>>{
+    let mut subs:Vec<_>=direct_files(media_dir)?.into_iter().filter(|p|p.extension().is_some_and(|e|e.eq_ignore_ascii_case("srt"))).collect();
     if is_upscaled(media_dir){
         if let Some(parent)=media_dir.parent(){
             for entry in fs::read_dir(parent).map_err(err)?{
@@ -153,28 +169,36 @@ pub fn import_dir(dir:&Path,ffprobe:&str)->Result<ImportReport>{
             }
         }
     }
-    let mut clip_files:BTreeMap<String,Vec<PathBuf>>=BTreeMap::new();
-    for path in files.into_iter().filter(|p|video_file(p)){
-        clip_files.entry(clean_stem(&file_name(&path))).or_default().push(path);
+    Ok(subs)
+}
+pub fn import_files(paths:Vec<PathBuf>,ffprobe:&str)->Result<ImportReport>{
+    let mut directories=BTreeSet::new();
+    for p in &paths{
+        if !p.is_absolute() || !p.is_file() || !video_file(p){return Err(format!("Not a supported video file: {}",p.display()))}
+        if let Some(dir)=p.parent(){directories.insert(dir.to_path_buf());}
     }
+    let mut subs=Vec::new();
+    for dir in &directories{subs.extend(folder_subtitles(dir)?);}
+    subs.sort();subs.dedup();
+    let source=if directories.len()==1{directories.first().unwrap().to_string_lossy().into_owned()}else{"selected files".into()};
+    assemble_import(paths,subs,source,ffprobe)
+}
+fn assemble_import(mut paths:Vec<PathBuf>,subs:Vec<PathBuf>,source_directory:String,ffprobe:&str)->Result<ImportReport>{
+    paths.sort();paths.dedup();
     let mut clips=Vec::new();
     let mut matched=BTreeSet::new();
-    for (stem,choices) in clip_files{
-        // A recognized Topaz export suffix wins over the original. Do not
-        // auto-pick between multiple unrecognized files with the same stem.
-        let exports:Vec<_>=choices.iter().filter(|p|file_name(p).to_ascii_lowercase()!=stem).collect();
-        let p=match (choices.len(),exports.len()){
-            (1,_)=>&choices[0],(_,1)=>exports[0],
-            _=>return Err(format!("Several clips have the same base name ({stem}); select an unambiguous upscaled folder.")),
-        };
-        let (duration_ms,streams)=probe(p,ffprobe)?;
-        let (subtitles,warnings)=unique_subtitles(p,&subs);
-        for sub in &subtitles {matched.insert((stem.clone(),sub.language.clone()));}
-        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(p),duration_ms,repeats:1,chapter:true,streams,subtitles,warnings,identity:Default::default()});
+    let mut errors=Vec::new();
+    for p in paths {
+        let (duration_ms,streams)=match probe(&p,ffprobe){Ok(v)=>v,Err(e)=>{errors.push(format!("{}: {e}",p.display()));continue}};
+        // Only match subtitles from the selected file's own folder or its Original sibling.
+        let candidates:Vec<_>=subs.iter().filter(|s|s.parent()==p.parent()||p.parent().is_some_and(|d|is_upscaled(d)&&s.parent().is_some_and(|sd|sd.parent()==d.parent()&&sd.file_name().is_some_and(|n|n.eq_ignore_ascii_case("original"))))).cloned().collect();
+        let (subtitles,warnings)=unique_subtitles(&p,&candidates);
+        for sub in &subtitles {let key=subtitle_key(Path::new(&sub.path));matched.extend(candidates.iter().filter(|p|subtitle_key(p)==key).cloned());}
+        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(&p),duration_ms,repeats:1,chapter:true,streams,subtitles,warnings,identity:Default::default()});
     }
-    if clips.is_empty(){return Err("No video clips in the selected folder.".into())}
-    let unmatched_subtitles=subs.iter().filter(|p|!matched.contains(&subtitle_key(p))).map(|p|p.to_string_lossy().into_owned()).collect();
-    Ok(ImportReport{clips,source_directory:media_dir.to_string_lossy().into_owned(),unmatched_subtitles})
+    if clips.is_empty(){return Err(if errors.is_empty(){"No video clips in the selected folder or files.".into()}else{errors.join("\n")})}
+    let unmatched_subtitles=subs.iter().filter(|p|!matched.contains(*p)).map(|p|p.to_string_lossy().into_owned()).collect();
+    Ok(ImportReport{clips,source_directory,unmatched_subtitles,errors})
 }
 fn escape_concat(path: &str) -> Result<String> {
     if path.contains(['\n','\r','\0']) || !Path::new(path).is_absolute() { return Err("Unsupported input path".into()); }
@@ -290,6 +314,11 @@ mod tests {
         assert!(generated.status.success(),"{}",String::from_utf8_lossy(&generated.stderr));
         fs::write(tmp.path().join("clip.eng.srt"),"1\n00:00:00,200 --> 00:00:00,700\nSynthetic caption\n").unwrap();
         let mut clips=import_dir(tmp.path(),"ffprobe").unwrap().clips;
+        let second=tmp.path().join("second.mp4");fs::copy(&src,&second).unwrap();
+        let bad=tmp.path().join("bad.mp4");fs::write(&bad,"not media").unwrap();
+        let report=import_files(vec![src.clone(),second.clone(),bad], "ffprobe").unwrap();
+        assert_eq!(report.clips.len(),2);assert_eq!(report.errors.len(),1);
+        assert_eq!(import_files(vec![second], "ffprobe").unwrap().clips.len(),1);
         assert_eq!(clips.len(),1); clips[0].repeats=2;
         let p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None};
         let job=export(&p,tmp.path(),"ffprobe").unwrap();
