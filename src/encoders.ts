@@ -13,3 +13,13 @@ export const encoderControls:Record<EncoderKind,{label:string;quality:string;min
   amf:{label:"AMD AMF",quality:"Quality (CQP)",min:0,presets:["speed","balanced","quality"]},
   qsv:{label:"Intel Quick Sync",quality:"Quality (ICQ)",min:1,presets:["veryfast","faster","fast","medium","slow","slower","veryslow"]}
 };
+
+// Descriptions from FFmpeg's hevc_nvenc preset help; retain the exact stored p1–p7 values.
+const nvencPresetLabels:Record<string,string>={
+  p1:"P1 – Fastest (lowest quality)",p2:"P2 – Faster (lower quality)",p3:"P3 – Fast (low quality)",
+  p4:"P4 – Medium / balanced",p5:"P5 – Slow (good quality)",p6:"P6 – Slower (better quality)",
+  p7:"P7 – Slowest (best quality)"
+};
+export function encoderPresetLabel(encoder:EncoderKind,preset:string):string{
+  return encoder==="nvenc"?nvencPresetLabels[preset]??preset:preset;
+}

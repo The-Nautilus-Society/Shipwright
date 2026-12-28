@@ -34,8 +34,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .preview video{flex:1;min-height:0;width:100%;object-fit:contain}
 .previewFooter{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:5px 8px;background:#171d29;color:#adb6c9;font-size:11px;min-height:26px}
 .previewFooter span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.timelineControls{flex-wrap:wrap}
-.timelineControls input[type=range]{flex:1;min-width:60px;accent-color:var(--accent)}
+.timelineControls{flex-wrap:wrap;row-gap:4px}.timelineControls h2{margin:0;font-size:13px;white-space:nowrap}.timelineControls button{white-space:nowrap;flex:none}
+.timelineScale{display:grid;gap:1px}
 .timeline{display:flex;align-items:stretch;gap:4px;padding:6px;background:#151a24;overflow-x:auto;min-height:90px;border-radius:7px;border:1px solid var(--line)}
 .block{display:flex;flex-direction:column;gap:3px;padding:4px;min-width:90px;flex-shrink:0;background:#303854;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;user-select:none;touch-action:pan-y;cursor:grab}
 .block span,.block small{width:100%;overflow:hidden;text-overflow:ellipsis}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10 Nightly – compact timeline controls and clearer NVIDIA presets
+
+- Put playback, named loops, elapsed/total time and clip details on one compact timeline toolbar; remove the duplicate total and shorten the chapter legend. Controls wrap when space is limited.
+- Label NVIDIA NVENC P1–P7 by speed and quality; preserve the same underlying preset values and saved settings.
+
 ## 0.1.9 Nightly – adjustable preview and merged timeline
 
 - Drag the clip-order splitter or the preview’s lower edge to resize independently; keyboard arrow controls and saved sizes are supported.

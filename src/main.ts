@@ -8,7 +8,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import "./style.css";
 import releaseHistory from "./releaseHistory.json";
-import { freshEncoder, encoderControls, type EncoderKind, type EncoderSettings, type EncoderCapability } from "./encoders";
+import { freshEncoder, encoderControls, encoderPresetLabel, type EncoderKind, type EncoderSettings, type EncoderCapability } from "./encoders";
 
 type MediaIdentity = {sha256?:string;sha256Size?:number;sha256Modified?:string};
 type Subtitle = {path:string;language:string} & MediaIdentity;
@@ -47,9 +47,8 @@ root.innerHTML=`
 <div id="importStatus" class="importStatus" role="status">Import a folder, select files, or drop videos here.</div>
 <div class="preview" id="preview"><video id="video" muted preload="metadata" aria-label="Clip preview"></video><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button><button id="mutePreview" aria-pressed="true">Unmute</button><button id="fullscreenPreview" title="Toggle fullscreen preview">Fullscreen</button></div></div>
 <div id="previewResize" class="splitter horizontal" role="separator" tabindex="0" aria-label="Resize video preview height" aria-orientation="horizontal" aria-controls="preview"></div>
-<div class="sectionHead"><h2>Timeline</h2><div class="row"><span id="runtime">00:00:00</span><button id="clipDetails" disabled>Clip details</button></div></div>
-<div class="row timelineControls"><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><span class="timeReadout" aria-label="Elapsed and total timeline duration"><span id="position">00:00:00</span> / <span id="totalTime">00:00:00</span></span></div>
-<div class="mergedScrubber"><div id="chapterTrack" class="chapterTrack" aria-hidden="true"></div><input id="playhead" aria-label="Merged timeline position" type="range" min="0" max="1" value="0" step="1"></div><p class="hint compactHint">Chapter sections are highlighted; thin dividers mark loop repetitions.</p>
+<div class="row timelineControls" role="group" aria-labelledby="timelineTitle"><h2 id="timelineTitle">Timeline</h2><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><span class="timeReadout" aria-label="Elapsed and total timeline duration"><span id="position">00:00:00</span> / <span id="totalTime">00:00:00</span></span><button id="clipDetails" disabled>Clip details</button></div>
+<div class="timelineScale"><div class="mergedScrubber"><div id="chapterTrack" class="chapterTrack" aria-hidden="true"></div><input id="playhead" aria-label="Merged timeline position" aria-describedby="timelineLegend" type="range" min="0" max="1" value="0" step="1"></div><p id="timelineLegend" class="hint compactHint">Highlighted sections: chapters · thin dividers: loop repeats</p></div>
 <div id="timeline" class="timeline"></div><p class="hint compactHint">Drag to reorder · Right-click for repeat, rename and chapter options.</p>
 <section class="jobPanel"><div class="sectionHead"><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
 </section></section><div id="boardResize" class="splitter vertical" role="separator" tabindex="0" aria-label="Resize clip order width" aria-orientation="vertical" aria-controls="board"></div><aside class="board" id="board"><div class="sectionHead"><div><h2>Clip order</h2><small id="boardCount">0 clips</small></div><button id="orderView">Grid view</button></div><div class="boardFilter"><input id="clipFilter" type="search" placeholder="Filter filename… (Ctrl+F)" aria-label="Filter clips by filename"/><button id="selectVisible">Select visible</button><button id="clearSelection">Clear</button></div><div class="row bulkControls"><span id="selectionCount">0 selected</span><label>Repeats <input id="bulkRepeat" type="number" min="1" max="100" value="2" aria-label="Bulk repeat count"/></label><button id="applyRepeat" disabled>Apply</button></div><p class="hint compactHint">Drag or edit a number to reorder · Double-click names to rename · Ctrl/Shift-click to select.</p><div id="list" class="list"></div></aside></main>
@@ -211,7 +210,7 @@ function render(){
  $("boardCount").textContent=boardFilter.trim()?`${visible.length}/${project.clips.length} clips`:`${project.clips.length} clips`;
  $("selectionCount").textContent=`${batchSelection.size} selected`;
  $<HTMLButtonElement>("applyRepeat").disabled=batchSelection.size===0;$<HTMLButtonElement>("clearSelection").disabled=batchSelection.size===0;$<HTMLButtonElement>("selectVisible").disabled=visible.length===0;
- const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;$("runtime").textContent=fmt(total);
+ const total=duration();$("summary").textContent=`${project.clips.length} clips · ${fmt(total)}`;
  $("totalTime").textContent=fmt(total);const head=$<HTMLInputElement>("playhead");head.max=String(Math.max(total,1));head.disabled=!total;position(Number(head.value));renderChapterTrack();syncMute();
  $("playTimeline").textContent=timelinePlaying?"⏸ Pause timeline":"▶ Play timeline";
  const tl=$("timeline"),list=$("list"),scroll=tl.scrollLeft,boardScroll=list.scrollTop;
@@ -299,7 +298,7 @@ function renderEncoderSettings(){
  const quality=$<HTMLInputElement>("crf"),preset=$<HTMLSelectElement>("preset");
  $("qualityLabel").textContent=spec.quality;quality.min=String(spec.min);
  quality.value=String(selected==="cpu"?project.crf:project.encoder[selected].quality);
- preset.replaceChildren(...spec.presets.map(p=>new Option(p,p)));
+ preset.replaceChildren(...spec.presets.map(p=>new Option(encoderPresetLabel(selected,p),p)));
  preset.value=selected==="cpu"?project.preset:project.encoder[selected].preset;
  quality.disabled=!valid;preset.disabled=!valid;
 }
