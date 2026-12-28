@@ -134,3 +134,14 @@ main{grid-template-columns:minmax(0,1fr) 9px clamp(315px,var(--board-width,47%),
 #trackSettings .field{display:grid;grid-template-columns:minmax(140px,.8fr) minmax(0,1fr)}#trackSettings p{margin:6px 0;font-size:11px;color:#a3aec3}
 
 .trimSettings{margin:8px 0}.trimSettings .field{flex:1;min-width:180px}.trimSettings .field input{min-width:70px;width:100%}.trimSettings h3{margin-top:0}#clipPanel .trimSettings p.error{color:#ffc38a}
+
+.sampleResults{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:8px}
+.sampleCard{min-width:0;border:1px solid var(--border,#3a455a);padding:8px;border-radius:6px}
+.sampleCard video,.sampleCard img{display:block;width:100%;max-height:320px;object-fit:contain;background:#000}
+.sampleCard video[hidden]{display:none}
+.sampleCard p{white-space:pre-line;overflow-wrap:anywhere;font-size:.82rem}
+.samplePath{user-select:all}
+#encodeDialog:has(#sampleComparison[open]){width:min(1150px,calc(100vw - 32px));max-width:calc(100vw - 32px)}
+.releaseActions{display:flex;gap:5px;align-items:center;flex-wrap:wrap;margin-top:3px}
+.releaseActions button{font-size:11px;padding:3px 6px}
+.releaseActions button[hidden]{display:none}

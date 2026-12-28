@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.14 Nightly – encode comparison and frame-rate control
+
+- Compare 5, 10, 30 or 60-second sample encodes from a selected clip or the virtual timeline playhead. Compare actual encoded size, bitrate, elapsed time, rough projected full output size and source data savings plus side-by-side playback or decoded stills.
+- New projects keep the original nominal frame rate by default; existing projects preserve their previous 60 fps default. Choose supported output rates explicitly, with encoder capability checks.
+- View released but not yet installed changelog entries, refresh the newest notes, and use explicit What's new and Update available buttons.
+- Preview subtitles scale with the displayed video rectangle, including fullscreen and letterbox bars.
+- Detect numbered camera-angle filename groups without a separator before loop (including letter suffixes).
+
 ## 0.1.13 Nightly – live encode estimates and styled subtitle burn-in
 
 - Encode progress now shows wall-clock elapsed time, approximate remaining time, bytes written and estimated final filesize after enough progress. Final output size is measured from the completed file; estimates remain approximate and change with the content.

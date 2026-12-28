@@ -20,4 +20,10 @@ assert.deepEqual(findLoopGroups([clip('scene loop 1'),clip('scene loop 2')]),[])
 assert.deepEqual(findLoopGroups([a,b,c,a]),[]);
 assert.deepEqual(findLoopGroups([a,b,c,cut,a]),[]);
 assert.deepEqual(findLoopGroups([clip('loopA'),clip('loopB')]),[{start:0,end:2}]);
+assert.deepEqual(findLoopGroups([clip('scene_loop_a_4K_60fps'),clip('scene_loop_b_4K_60fps'),clip('scene_loop_c_4K_60fps')]),[{start:0,end:3}]);
+assert.deepEqual(findLoopGroups([clip('scene-loop-a'),clip('scene-loop-b')]),[{start:0,end:2}]);
+const numbered=['X02','X03','X04b','X04','Y02'].flatMap(prefix=>['a','b','c','d'].map(angle=>clip(prefix+'loop_'+angle)));
+assert.deepEqual(findLoopGroups(numbered),[0,4,8,12,16].map(start=>({start,end:start+4})));
+assert.deepEqual(repeatLoopGroups(numbered).slice(0,8).map(c=>c.path),[...numbered.slice(0,4),...numbered.slice(0,4)].map(c=>c.path));
+assert.deepEqual(findLoopGroups([clip('sloop_a'),clip('sloop_b')]),[]);
 console.log('PASS: ordered group expansion, strict filename grouping, preserved media reference metadata, repeat reset, and original-deletion safety');

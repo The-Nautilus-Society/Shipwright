@@ -18,19 +18,37 @@ type Clip = {path:string;label:string;durationMs:number;trimStartMs?:number;trim
 type Crop = {width:number;height:number;x:number;y:number};
 type SubtitleBurnIn={language:string;fontFamily:string;fontSize:number;color:string};
 type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>;burnIn:SubtitleBurnIn};
-type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings};
-type ExportJob = {directory:string;args:string[];durationMs:number;languages:string[]};
+const outputRates={"24000/1001":"23.976 (24000/1001)","24/1":"24","25/1":"25","30000/1001":"29.97 (30000/1001)","30/1":"30","50/1":"50","60000/1001":"59.94 (60000/1001)","60/1":"60","120/1":"120"} as const;
+type OutputFps=string;
+function normalizedRate(value:string|undefined):string|null{
+ if(!value||!/^\d+\/\d+$/.test(value))return null;
+ let[n,d]=value.split("/").map(Number);
+ if(!Number.isSafeInteger(n)||!Number.isSafeInteger(d)||n<=0||d<=0||n>0xffffffff||d>0xffffffff)return null;
+ let a=n,b=d;while(b){const r=a%b;a=b;b=r}n/=a;d/=a;
+ return n<d||n>240*d||n>1000000||d>1000000?null:n+"/"+d;
+}
+function fpsLabel(rate:string){return outputRates[rate as keyof typeof outputRates]??(rate.endsWith("/1")?rate.slice(0,-2):rate)}
+function resolvedRate(p:Project):{rate:string|null;reason:string}{
+ if(p.outputFps!=="original"){const rate=normalizedRate(p.outputFps);return {rate,reason:rate?"":"Choose a supported output frame rate."}}
+ if(!p.clips.length)return {rate:null,reason:"Import clips to determine the original nominal frame rate."};
+ const rates=p.clips.map(c=>normalizedRate(c.streams.find(s=>s.codecType==="video")?.rFrameRate));
+ if(rates.some(r=>!r))return {rate:null,reason:"Original frame rate is unknown or outside the supported exact 1–240 fps range. Choose an explicit rate."};
+ if(rates.some(r=>r!==rates[0]))return {rate:null,reason:"Sources have different nominal frame rates. Choose an explicit rate."};
+ return {rate:rates[0],reason:""};
+}
+type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings;outputFps:OutputFps};
+type ExportJob = {directory:string;args:string[];durationMs:number;languages:string[];outputFps:OutputFps};
 type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:string[];errors:string[]};
 type ToolStatus = {ffmpeg:string;ffprobe:string;ffmpegOk:boolean;ffprobeOk:boolean;canDownload:boolean};
 type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string;elapsedMs:number;etaMs:number|null;outputBytes:number|null;projectedBytes:number|null};
 const freshBurnIn=():SubtitleBurnIn=>({language:"",fontFamily:"Arial",fontSize:20,color:"#ffffff"});
 const freshTracks=():TrackMetadata=>({videoLanguage:"",audioLanguage:"",videoTitle:"",hardSubtitleLanguage:"",subtitleLanguages:{},burnIn:freshBurnIn()});
-const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null,previewMuted:true,tracks:freshTracks(),encoder:freshEncoder()});
+const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null,previewMuted:true,tracks:freshTracks(),encoder:freshEncoder(),outputFps:"original"});
 let savedProjects:string[]=[];
 let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
 let scrubbing=false;
 let saving=false, downloadingTools=false, closing=false, preparing=false, updating=false, checking=false;
-let signedBuild=false, installedVersion="0.0.0", installedChannel="development", portableUpdater=false, historyPage=0, historyMore=false, historyLoading=false;
+let signedBuild=false, installedVersion="0.0.0", installedChannel="development", portableUpdater=false, historyPage=0, historyMore=false, historyLoading=false, offerCheckFailed=false;
 type ReleaseNote={version:string;date:string;title:string;body:string;prerelease:boolean};
 let releases:ReleaseNote[]=[...releaseHistory];
 let observer:IntersectionObserver|null=null;
@@ -41,7 +59,7 @@ let boardFilter="", batchSelection=new Set<Clip>(), selectionAnchor:Clip|null=nu
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const root=$<HTMLDivElement>("app");
 root.innerHTML=`
-<header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression <button id="buildBadge" class="buildBadge" title="Left-click: changelog · Right-click: check for updates">dev</button></small></div></div><div class="actions">
+<header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression <button id="buildBadge" class="buildBadge" title="Left-click: changelog · Right-click: check for updates">dev</button></small><div class="releaseActions"><button id="whatsNew" title="View installed and published release notes">What's new</button><button id="updateAvailable" class="primary" hidden title="Review the available update before installing">Update available</button></div></div></div><div class="actions">
 <button id="new">New</button><button id="import">Import folder</button><button id="importFiles">Import files</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="encodeSettings">Encode settings</button><button id="export" class="primary">Prepare encode</button><button id="settings">Settings</button></div></header>
 <main id="main"><section class="workspace" id="workspace"><div class="sectionHead"><h2 id="projectTitle">Untitled project</h2><span id="summary">0 clips</span></div>
 <div class="row wrap"><label class="field grow">Project name<input id="name"/></label><label class="field">Saved &amp; recent projects<select id="recent"><option value="">Choose…</option></select></label></div>
@@ -56,12 +74,13 @@ root.innerHTML=`
 <section class="jobPanel"><div class="sectionHead"><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
 </section></section><div id="boardResize" class="splitter vertical" role="separator" tabindex="0" aria-label="Resize clip order width" aria-orientation="vertical" aria-controls="board"></div><aside class="board" id="board"><div class="sectionHead"><div><h2>Clip order</h2><small id="boardCount">0 clips</small></div><button id="orderView">Grid view</button></div><div class="boardFilter"><input id="clipFilter" type="search" placeholder="Filter filename… (Ctrl+F)" aria-label="Filter clips by filename"/><button id="selectVisible">Select visible</button><button id="clearSelection">Clear</button></div><div class="row wrap bulkControls"><span id="selectionCount">0 selected</span><label>Repeats <input id="bulkRepeat" type="number" min="1" max="100" value="2" aria-label="Bulk repeat count"/></label><button id="applyRepeat" disabled>Apply</button><button id="removeSelected" title="Remove selected timeline entries, never source files" disabled>Remove selected</button></div><p class="hint compactHint">Drag or edit a number to reorder · Double-click names to rename · Ctrl/Shift-click to select.</p><div id="list" class="list"></div></aside></main>
 <dialog id="clipDialog"><div class="sectionHead"><h2>Clip details</h2><button id="closeClip">Close</button></div><div id="clipPanel">No clip selected.</div></dialog>
-<dialog id="encodeDialog"><div class="sectionHead"><h2>Encode settings</h2><button id="closeEncode">Close</button></div><label class="field">HEVC encoder<select id="encoderKind"><option>Checking encoders…</option></select></label><p id="encoderStatus" class="hint" role="status">Testing available encoders with a short synthetic video…</p><button id="retryEncoders">Recheck encoders</button><label class="field"><span id="qualityLabel">Quality (CRF)</span><input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"></select></label><p class="hint">Lower quality numbers generally preserve more detail. CRF, CQ, CQP and ICQ are different quality scales.</p><p class="hint">HEVC Main10 · 60fps · source dimensions · AAC · MP4 · one final encode</p>
+<dialog id="encodeDialog"><div class="sectionHead"><h2>Encode settings</h2><button id="closeEncode">Close</button></div><label class="field">HEVC encoder<select id="encoderKind"><option>Checking encoders…</option></select></label><p id="encoderStatus" class="hint" role="status">Testing available encoders with a short synthetic video…</p><button id="retryEncoders">Recheck encoders</button><label class="field"><span id="qualityLabel">Quality (CRF)</span><input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"></select></label><p class="hint">Lower quality numbers generally preserve more detail. CRF, CQ, CQP and ICQ are different quality scales.</p><label class="field">Output frame rate<select id="outputFps"></select></label><p id="outputFpsHint" class="hint"></p><p class="hint">Output is constant frame rate. Keep original preserves the shared nominal source rate, not exact variable frame timing. Frames may be dropped or duplicated; no interpolation.</p><p class="hint">HEVC Main10 · source dimensions · AAC · MP4 · one final encode</p>
 <section class="tools"><h2>Export track metadata</h2><p class="hint">Use three-letter ISO-639 language codes. Blank preserves the source language. Hardcoded subtitles describe the video track without creating a separate subtitle track.</p><div id="trackSettings"></div><datalist id="trackLanguages"><option value="und">Undetermined</option><option value="eng">English</option><option value="jpn">Japanese</option><option value="zho">Chinese</option><option value="fra">French</option><option value="deu">German</option><option value="spa">Spanish</option><option value="nor">Norwegian</option><option value="kor">Korean</option><option value="rus">Russian</option></datalist></section>
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
+<details class="tools" id="sampleComparison"><summary>Compare short sample encodes</summary><p class="hint">Test the same interval with different encoder, quality, preset or output frame-rate settings. Other settings and the source interval stay fixed until you clear the comparison. Temporary outputs are removed when Shipwright closes.</p><div class="row wrap"><label class="field">Sample from <select id="sampleSource"><option value="clip">Selected clip (from its retained start)</option><option value="timeline">Merged timeline (from playhead)</option></select></label><label class="field">Duration <select id="sampleLength"><option value="5000">5 sec</option><option value="10000">10 sec</option><option value="30000">30 sec</option><option value="60000">60 sec</option></select></label></div><div class="row wrap"><button id="startSample" class="primary">Encode sample with current settings</button><button id="cancelSample" hidden>Cancel sample</button><button id="clearSamples">Clear comparison</button></div><p id="sampleInterval" class="hint"></p><progress id="sampleProgress" max="100" value="0" hidden></progress><p id="sampleStatus" class="hint" role="status"></p><div id="samplePlayback" class="row wrap" hidden><button id="playSamples">Play samples together</button><button id="pauseSamples">Pause all</button><label class="field grow">Seek all <input id="sampleSeek" type="range" min="0" max="1" value="0" step="1" aria-label="Shared sample seek position"/></label></div><div id="sampleResults" class="sampleResults"></div></details>
 </dialog>
 <dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables. Paths starting with ./ are relative to Shipwright-data (or the app data folder).</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section><section class="tools"><h2>Updates</h2><p id="version">Development</p><p class="hint">GPL-3.0-only · Copyright (C) 2026 CuddleBear</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></section></dialog>
-<dialog id="changelogDialog"><div class="sectionHead"><h2>What's new</h2><button id="closeChangelog">Close</button></div><div class="row wrap changelogMeta"><span id="installedVersion">Installed: …</span><span id="updateOffer" class="hint">Checking…</span><button id="changelogCheck">Check now</button><button id="changelogInstall" class="primary" hidden>Install &amp; restart</button><label class="onlyNew"><input id="onlyNew" type="checkbox"/> From installed version on</label></div><p id="historyStatus" class="hint"></p><div id="changelogList"></div><button id="olderReleases" hidden>Older releases</button></dialog>
+<dialog id="changelogDialog"><div class="sectionHead"><h2>What's new</h2><button id="closeChangelog">Close</button></div><div class="row wrap changelogMeta"><span id="installedVersion">Installed: …</span><span id="updateOffer" class="hint">Checking…</span><button id="changelogCheck">Check now</button><button id="changelogInstall" class="primary" hidden>Install &amp; restart</button><label class="onlyNew"><input id="onlyNew" type="checkbox"/> Installed + newer</label></div><p id="historyStatus" class="hint"></p><div id="changelogList"></div><button id="olderReleases" hidden>Older releases</button></dialog>
 <dialog id="updateProgress"><div class="sectionHead"><h2>Installing signed update</h2></div><p id="updateProgressText">Preparing…</p><progress id="updateProgressBar" max="100"></progress><p class="hint">Shipwright will restart after the verified update. Your projects, media, and application data remain in place.</p></dialog>
 <dialog id="unsavedDialog"><h2>Save project changes?</h2><p>Your timeline has unsaved changes.</p><form method="dialog" class="row wrap"><button value="save" class="primary" autofocus>Save</button><button value="discard">Discard</button><button value="cancel">Cancel</button></form></dialog>
 <dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
@@ -81,10 +100,18 @@ function syncBurnPreviewStyle(){
  const el=$("previewCaption"),b=project.tracks.burnIn,v=video(),stage=$("previewStage");
  const styled=!!b.language&&previewLanguage===b.language;
  el.classList.toggle("burnedPreview",styled);
- if(!styled){el.style.removeProperty("font-family");el.style.removeProperty("font-size");el.style.removeProperty("color");el.style.removeProperty("--burn-outline");el.style.removeProperty("bottom");return}
- // SRT libass uses a 288-unit script height. The browser preview estimates that scale within the displayed video.
+ // Size the captions to the displayed video rectangle, excluding letterbox bars.
  const width=v.videoWidth||stage.clientWidth,height=v.videoHeight||stage.clientHeight;
  const shown=Math.min(stage.clientHeight,stage.clientWidth*height/Math.max(1,width));
+ const shownWidth=Math.min(stage.clientWidth,stage.clientHeight*width/Math.max(1,height));
+ const side=(stage.clientWidth-shownWidth)/2+shownWidth*.08;
+ el.style.left=el.style.right=side+"px";
+ if(!styled){
+  el.style.removeProperty("font-family");el.style.removeProperty("color");el.style.removeProperty("--burn-outline");
+  el.style.fontSize=Math.max(10,shown*.045)+"px";
+  el.style.bottom=((stage.clientHeight-shown)/2+shown*.05)+"px";return
+ }
+ // SRT libass uses a 288-unit script height. Estimate that scale within the displayed video.
  const scale=shown/288;
  el.style.fontFamily='"'+b.fontFamily+'", sans-serif';
  el.style.fontSize=Math.max(1,b.fontSize*scale)+"px";
@@ -137,7 +164,7 @@ function previewPosition(c:Clip,sourceSeconds:number){return startOf(selected)+r
 function status(s:unknown){$("status").textContent=String(s)}
 let projectRevision=0;
 function invalidatePrepared(){if(exported){exported=false;$<HTMLButtonElement>("encode").disabled=true;status("Project or media tools changed. Prepare a new encode.")}}
-function change(){projectRevision++;dirty=true;invalidatePrepared();if(selected>=0&&project.clips[selected]){const c=project.clips[selected];repetition=Math.min(repetition,c.repeats-1);position(previewPosition(c,video().readyState?video().currentTime:pendingSeek))}render()}
+function change(){projectRevision++;dirty=true;invalidatePrepared();if(selected>=0&&project.clips[selected]){const c=project.clips[selected];repetition=Math.min(repetition,c.repeats-1);position(previewPosition(c,video().readyState?video().currentTime:pendingSeek))}render();if(encoderKey!==mediaKey())void refreshEncoders()}
 function resetPreview(){timelinePlaying=false;scrubbing=false;selected=-1;repetition=0;pendingSeek=0;clearPreviewSubtitles();delete video().dataset.autoPlay;video().pause();video().removeAttribute("src");video().load();$("proxy").hidden=true;$("previewHint").textContent="Select a clip to preview the original file.";position(0);}
 function position(ms:number){const total=duration(),at=Math.max(0,Math.min(total,Math.round(ms))),head=$<HTMLInputElement>("playhead");head.value=String(at);head.setAttribute("aria-valuetext",timelineTime(at)+" of "+timelineTime(total));$("position").textContent=timelineTime(at)}
 function renderChapterTrack(){
@@ -353,7 +380,7 @@ function refreshRecent(){
 }
 async function refreshSavedProjects(){savedProjects=await invoke<string[]>("list_projects");refreshRecent()}
 function remember(path:string){localStorage.setItem("recent",JSON.stringify([path,...recent().filter(p=>p!==path)].slice(0,15)));refreshRecent();}
-function syncFields(){project.encoder??=freshEncoder();project.tracks={...freshTracks(),...project.tracks,burnIn:{...freshBurnIn(),...project.tracks?.burnIn}};project.previewMuted=project.previewMuted!==false;syncMute();$<HTMLInputElement>("name").value=project.name;renderEncoderSettings();setCropFields(project.crop);}
+function syncFields(){project.encoder??=freshEncoder();project.outputFps??="60/1";project.tracks={...freshTracks(),...project.tracks,burnIn:{...freshBurnIn(),...project.tracks?.burnIn}};project.previewMuted=project.previewMuted!==false;syncMute();$<HTMLInputElement>("name").value=project.name;renderEncoderSettings();setCropFields(project.crop);if(encoderKey!==mediaKey())void refreshEncoders();}
 function setCropFields(c:Crop|null){for(const [id,key] of [["cw","width"],["ch","height"],["cx","x"],["cy","y"]] as const)$<HTMLInputElement>(id).value=c?String(c[key]):key==="width"||key==="height"?"":"0"}
 async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  if(!path){const safe=project.name.replace(/[<>:"/\\|?*]/g,"_")||"project";const sep=projectsDir.includes("\\")?"\\":"/";const p=await save({defaultPath:(projectsDir?projectsDir+sep:"")+safe+".shipwright.json",filters:[{name:"Shipwright project",extensions:["json"]}]});if(!p)return false;path=p.endsWith(".shipwright.json")?p:p+".shipwright.json"}
@@ -375,21 +402,26 @@ async function load(path:string){if(!await canDiscard())return;const p=await inv
 $("new").onclick=()=>void run(async()=>{if(!await canDiscard())return;projectRevision++;invalidatePrepared();project=fresh();resetBoard();projectPath=null;dirty=false;resetPreview();thumbnails.clear();syncFields();render();status("New project.")});
 let encoderKey="", encoderResults:EncoderCapability[]|null=null, encoderProbeError="", encoderGeneration=0;
 let encoderPending:{key:string;promise:Promise<EncoderCapability[]>}|null=null;
-const mediaKey=()=>JSON.stringify([ffmpeg(),ffprobe()]);
+const mediaKey=()=>JSON.stringify([ffmpeg(),ffprobe(),resolvedRate(project).rate,resolvedRate(project).reason]);
 function renderEncoderSettings(){
+ const resolved=resolvedRate(project),rate=$<HTMLSelectElement>("outputFps");
+ rate.replaceChildren(new Option("Keep original frame rate","original"),...Object.entries(outputRates).map(([value,label])=>new Option(label+" fps",value)));
+ if(project.outputFps!=="original"&&!Object.hasOwn(outputRates,project.outputFps))rate.append(new Option(fpsLabel(project.outputFps)+" fps (saved)",project.outputFps));
+ rate.value=project.outputFps;
+ const fpsHint=$("outputFpsHint");fpsHint.textContent=resolved.rate?"Resolved output: "+fpsLabel(resolved.rate)+" fps"+(project.outputFps==="original"?" (source nominal)":""):resolved.reason;fpsHint.classList.toggle("error",!resolved.rate&&project.clips.length>0);
  const selected=project.encoder.selected,spec=encoderControls[selected],current=encoderKey===mediaKey()?encoderResults:null;
- const available=current?.filter(r=>r.available)??[],valid=available.some(r=>r.encoder===selected),checking=current===null&&!encoderProbeError;
+ const available=current?.filter(r=>r.available)??[],valid=available.some(r=>r.encoder===selected),checking=!!resolved.rate&&current===null&&!encoderProbeError;
  const select=$<HTMLSelectElement>("encoderKind");select.replaceChildren();
  for(const r of available)select.append(new Option(encoderControls[r.encoder].label,r.encoder));
  if(!valid){const saved=new Option(spec.label+(checking?" — checking…":" — unavailable (saved)"),selected);saved.disabled=true;select.prepend(saved)}
  select.value=selected;select.disabled=available.length===0;
  const selectedStatus=current?.find(r=>r.encoder===selected);
  const hint=$("encoderStatus");
- hint.textContent=checking?"Testing small synthetic Main10 encodes locally. No project media is used."
-  :valid?"Encoder initialized and verified HEVC Main10, 10-bit, 60 fps on this FFmpeg."
+ hint.textContent=!resolved.rate?resolved.reason:checking?"Testing small synthetic Main10 encodes locally. No project media is used."
+  :valid?`Encoder initialized and verified HEVC Main10, 10-bit, ${fpsLabel(resolved.rate)} fps in a small synthetic encode. Full-size hardware limits may differ.`
   :spec.label+" is unavailable. "+(selectedStatus?.reason??encoderProbeError??"")+" Recheck or explicitly choose an available encoder.";
- hint.classList.toggle("error",!checking&&!valid);
- $<HTMLButtonElement>("retryEncoders").disabled=activeJob||updating||(checking&&encoderPending?.key===mediaKey());
+ hint.classList.toggle("error",!checking&&!valid&&!!resolved.rate);
+ $<HTMLButtonElement>("retryEncoders").disabled=!resolved.rate||activeJob||updating||(checking&&encoderPending?.key===mediaKey());
  const quality=$<HTMLInputElement>("crf"),preset=$<HTMLSelectElement>("preset");
  $("qualityLabel").textContent=spec.quality;quality.min=String(spec.min);
  quality.value=String(selected==="cpu"?project.crf:project.encoder[selected].quality);
@@ -399,12 +431,13 @@ function renderEncoderSettings(){
 }
 function resetEncoderProbe(){encoderGeneration++;encoderKey="";encoderResults=null;encoderProbeError="";encoderPending=null;invalidatePrepared();renderEncoderSettings()}
 function refreshEncoders(force=false):Promise<EncoderCapability[]>{
- const key=mediaKey();
+ const key=mediaKey(),resolved=resolvedRate(project);
+ if(!resolved.rate){encoderGeneration++;encoderPending=null;encoderKey=key;encoderResults=[];encoderProbeError=resolved.reason;renderEncoderSettings();return Promise.resolve([])}
  if(encoderPending?.key===key)return encoderPending.promise;
  if(force)invalidatePrepared();
  if(!force&&encoderKey===key&&encoderResults!==null)return Promise.resolve(encoderResults);
  const generation=++encoderGeneration;encoderKey=key;encoderResults=null;encoderProbeError="";
- const promise=invoke<EncoderCapability[]>("detect_encoders",{ffmpeg:ffmpeg(),ffprobe:ffprobe(),force}).then(results=>{
+ const promise=invoke<EncoderCapability[]>("detect_encoders",{ffmpeg:ffmpeg(),ffprobe:ffprobe(),outputFps:resolved.rate,force}).then(results=>{
   if(generation===encoderGeneration&&key===mediaKey()){encoderResults=results;encoderProbeError="";renderEncoderSettings()}
   return results;
  }).catch(e=>{
@@ -414,6 +447,11 @@ function refreshEncoders(force=false):Promise<EncoderCapability[]>{
  encoderPending={key,promise};renderEncoderSettings();return promise;
 }
 $("retryEncoders").onclick=()=>{if(!activeJob&&!updating)void refreshEncoders(true)};
+$<HTMLSelectElement>("outputFps").onchange=e=>{
+ const value=(e.target as HTMLSelectElement).value as OutputFps;
+ if((value!=="original"&&!normalizedRate(value))||value===project.outputFps)return;
+ project.outputFps=value;change();renderEncoderSettings();
+};
 $<HTMLSelectElement>("encoderKind").onchange=e=>{
  const next=(e.target as HTMLSelectElement).value as EncoderKind;
  if(!encoderResults?.some(r=>r.encoder===next&&r.available)||encoderKey!==mediaKey()){renderEncoderSettings();return}
@@ -537,6 +575,7 @@ $("export").onclick=()=>void run(async()=>{
  if(activeJob||updating||preparing)throw Error("An encode, update or preparation is running");
  const b=$<HTMLButtonElement>("export");b.disabled=true;preparing=true;
  try{
+  const resolved=resolvedRate(project);if(!resolved.rate)throw Error(resolved.reason);
   const capabilities=await refreshEncoders();
   if(encoderKey!==mediaKey()||!capabilities.some(r=>r.encoder===project.encoder.selected&&r.available)){
    const dialog=$<HTMLDialogElement>("encodeDialog");renderEncoderSettings();renderTrackSettings();if(!dialog.open)dialog.showModal();
@@ -548,16 +587,106 @@ $("export").onclick=()=>void run(async()=>{
   const job=await invoke<ExportJob>("export_job",{project:snapshot,directory,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
   if(revision!==projectRevision||key!==mediaKey()){invalidatePrepared();status("A job was prepared using earlier settings. Prepare a new job before starting.");return}
   exported=true;$<HTMLButtonElement>("encode").disabled=false;
-  status(`Prepared ${job.directory}\nEncoder: ${encoderControls[project.encoder.selected].label}\nDuration: ${timelineTime(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`);
+  status(`Prepared ${job.directory}\nEncoder: ${encoderControls[project.encoder.selected].label}\nOutput: ${fpsLabel(job.outputFps??resolved.rate)} fps\nDuration: ${timelineTime(job.durationMs)}\nSubtitles: ${job.languages.join(", ")||"none"}\nStart here or run run.ps1 independently. No source modified.`);
  }finally{b.disabled=false;preparing=false}
 });
-$("encode").onclick=()=>void run(async()=>{if(!exported||activeJob||updating)return;if(!await ask(`Start the HEVC encode with ${encoderControls[project.encoder.selected].label}? FFmpeg may use substantial CPU, GPU and disk resources.`))return;if(!exported||activeJob||updating)return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
+$("encode").onclick=()=>void run(async()=>{if(!exported||activeJob||updating||preparing)return;if(!await ask(`Start the HEVC encode with ${encoderControls[project.encoder.selected].label}? FFmpeg may use substantial CPU, GPU and disk resources.`))return;if(!exported||activeJob||updating||preparing)return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
 $("cancel").onclick=()=>void run(async()=>{if(await ask("Cancel this encode? The partial output will be kept for review."))await invoke("cancel_encode")});
 function encodeSize(bytes:number|null){
  if(bytes==null)return "—";
  const units=["B","KiB","MiB","GiB","TiB"],unit=Math.min(units.length-1,Math.floor(Math.log(Math.max(1,bytes))/Math.log(1024)));
  return `${(bytes/1024**unit).toFixed(unit?1:0)} ${units[unit]}`;
 }
+type SampleJob={directory:string;startMs:number;durationMs:number;fullDurationMs:number;sourceBytes:number};
+type SampleMedia={video:string;frame:string|null;durationMs:number};
+let sampleSession:{project:Project;startMs:number;lengthMs:number;selectedClip:number|null;tools:string;name:string}|null=null;
+let sampleBusy=false;
+function syncSampleControls(){
+ const locked=sampleSession!==null;
+ $<HTMLSelectElement>("sampleSource").disabled=locked;
+ $<HTMLSelectElement>("sampleLength").disabled=locked;
+ $<HTMLButtonElement>("startSample").disabled=sampleBusy||activeJob||preparing||updating||$("sampleResults").childElementCount>=8;
+ $<HTMLButtonElement>("clearSamples").disabled=sampleBusy||activeJob||preparing||!locked;
+}
+function sampleConfigLabel(p:Project){
+ const kind=p.encoder.selected;
+ const quality=kind==="cpu"?p.crf:p.encoder[kind].quality;
+ const preset=kind==="cpu"?p.preset:p.encoder[kind].preset,rate=resolvedRate(p).rate;
+ return encoderControls[kind].label+" · "+encoderControls[kind].quality+" "+quality+" · "+encoderPresetLabel(kind,preset)+" · "+(rate?fpsLabel(rate)+" fps":"unresolved fps");
+}
+const samplePlayers=()=>Array.from($("sampleResults").querySelectorAll<HTMLVideoElement>("video")).filter(v=>!v.hidden&&v.readyState>0&&!v.error);
+$("playSamples").onclick=()=>void run(async()=>{
+ const players=samplePlayers(),at=Number($<HTMLInputElement>("sampleSeek").value)/1000;
+ if(!players.length){$("sampleStatus").textContent="No playable sample in this preview decoder. Compare the exact decoded midpoint frames or open the encoded sample externally.";return}
+ for(const v of players){v.muted=true;v.currentTime=Math.min(at,v.duration)}
+ await Promise.allSettled(players.map(v=>v.play()));
+});
+$("pauseSamples").onclick=()=>samplePlayers().forEach(v=>v.pause());
+$<HTMLInputElement>("sampleSeek").oninput=e=>{const at=Number((e.target as HTMLInputElement).value)/1000;for(const v of samplePlayers())v.currentTime=Math.min(at,v.duration)};
+function addSampleCard(job:SampleJob,s:JobStatus,media:SampleMedia,label:string){
+ const card=document.createElement("article");card.className="sampleCard";
+ const heading=document.createElement("strong");heading.textContent=label;card.append(heading);
+ const player=document.createElement("video");player.controls=true;player.muted=true;player.preload="metadata";player.src=convertFileSrc(media.video);card.append(player);
+ player.ontimeupdate=()=>{if(samplePlayers()[0]===player&&!player.paused)$<HTMLInputElement>("sampleSeek").value=String(Math.round(player.currentTime*1000))};
+ if(media.frame){
+  const frame=document.createElement("img");frame.src=convertFileSrc(media.frame);frame.alt="Decoded midpoint of this exact encoded output";frame.title="Decoded midpoint (no lossy proxy)";
+  const detail=document.createElement("details"),summary=document.createElement("summary");summary.textContent="Compare decoded midpoint image";detail.open=true;detail.append(summary,frame);card.append(detail);
+  player.onerror=()=>{player.hidden=true;detail.open=true;card.append(text("p","HEVC playback unavailable here. This is a decoded midpoint of the actual sample, not a re-encoded proxy."))};
+ }else player.onerror=()=>{player.hidden=true;card.append(text("p","HEVC playback and decoded midpoint are unavailable. Open the actual sample with an external player."))};
+ const bytes=s.outputBytes,projected=bytes==null||!media.durationMs?null:bytes*job.fullDurationMs/media.durationMs;
+ const kbps=bytes==null||!media.durationMs?null:Math.round(bytes*8/media.durationMs);
+ const reduction=projected==null||!job.sourceBytes?null:100*(1-projected/job.sourceBytes);
+ const p=document.createElement("p");p.textContent=`Sample: ${encodeSize(bytes)} · ${kbps==null?"—":kbps+" kbps"} · Encode + verify: ${(s.elapsedMs/1000).toFixed(1)} s
+Estimated full size: ${projected==null?"—":"~"+encodeSize(projected)}${reduction==null?"":reduction>=0?" (~"+Math.round(reduction)+"% smaller than sources)":" (~"+Math.round(-reduction)+"% larger than sources)"}\nRough full encode time: ${media.durationMs?encodeEta(s.elapsedMs*job.fullDurationMs/media.durationMs):"—"}`;card.append(p);
+ const path=text("p",media.video);path.className="hint samplePath";card.append(path);
+ $("sampleResults").append(card);
+ const head=$<HTMLInputElement>("sampleSeek");head.max=String($("sampleResults").childElementCount===1?media.durationMs:Math.min(Number(head.max),media.durationMs));$("samplePlayback").hidden=false;
+}
+$("startSample").onclick=()=>void run(async()=>{
+ if(sampleBusy||activeJob||preparing||updating)return;
+ sampleBusy=true;preparing=true;syncSampleControls();$("sampleStatus").textContent="Preparing sample…";$("sampleProgress").hidden=false;$<HTMLProgressElement>("sampleProgress").value=0;
+ try{
+  const key=mediaKey(),toolsKey=JSON.stringify([ffmpeg(),ffprobe()]),capabilities=await refreshEncoders();
+  if(key!==mediaKey()||!capabilities.some(r=>r.encoder===project.encoder.selected&&r.available))throw Error("Selected encoder is unavailable. Recheck encoders first.");
+  if(!sampleSession){
+   const clipMode=$<HTMLSelectElement>("sampleSource").value==="clip";
+   if(!project.clips.length||clipMode&&selected<0)throw Error("Import and select a clip, or choose a timeline section.");
+   sampleSession={project:structuredClone(project),startMs:Number($<HTMLInputElement>("playhead").value),lengthMs:Number($<HTMLSelectElement>("sampleLength").value),selectedClip:clipMode?selected:null,tools:toolsKey,name:project.name};
+  }
+  if(sampleSession.tools!==toolsKey)throw Error("Media tools changed. Clear the comparison before testing again.");
+  const base=sampleSession,variant=structuredClone(base.project);
+  variant.crf=project.crf;variant.preset=project.preset;variant.encoder=structuredClone(project.encoder);variant.outputFps=project.outputFps;
+  const label=sampleConfigLabel(variant);
+  const job=await invoke<SampleJob>("start_sample",{project:variant,startMs:base.startMs,lengthMs:base.lengthMs,selectedClip:base.selectedClip,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
+  activeJob=true;preparing=false;
+  $("sampleInterval").textContent=`${base.name} · ${precise(job.startMs)} – ${precise(job.startMs+job.durationMs)} · Full timeline ${fmt(job.fullDurationMs)} · Unique original video files ${encodeSize(job.sourceBytes)}. Full duration includes repeats and trims; estimates scale this sample, so actual size/time vary with content.`;
+  $("cancelSample").hidden=false;$("cancel").hidden=false;
+  let s:JobStatus;
+  for(;;){
+   try{s=await invoke<JobStatus>("encode_status")}catch(e){$("sampleStatus").textContent="Waiting for sample status: "+String(e);await new Promise(r=>setTimeout(r,1500));continue}
+   if(s.directory!==job.directory)throw Error("Sample job status changed unexpectedly.");
+   $<HTMLProgressElement>("sampleProgress").value=s.totalMs?s.encodedMs*100/s.totalMs:0;
+   $("sampleStatus").textContent=`${label} · ${s.state} · ${fmt(s.elapsedMs)} elapsed · ${encodeSize(s.outputBytes)} written`;
+   $("cancelSample").hidden=s.state!=="running";$("cancel").hidden=s.state!=="running";
+   if(!["running","verifying","cancelling"].includes(s.state))break;
+   await new Promise(r=>setTimeout(r,500));
+  }
+  if(s.state!=="complete")throw Error(s.message);
+  const media=await invoke<SampleMedia>("sample_result",{directory:job.directory,ffmpeg:ffmpeg(),ffprobe:ffprobe()});
+  addSampleCard(job,s,media,label);$("sampleStatus").textContent="Sample verified. Adjust encoder, quality or preset, then encode another sample of the same interval.";
+ }catch(e){$("sampleStatus").textContent=String(e)}
+ finally{activeJob=false;preparing=false;sampleBusy=false;$("cancelSample").hidden=true;$("cancel").hidden=true;$("sampleProgress").hidden=true;syncSampleControls()}
+});
+$("cancelSample").onclick=()=>void invoke("cancel_encode").catch(e=>{$("sampleStatus").textContent=String(e)});
+$("clearSamples").onclick=()=>void run(async()=>{
+ if(sampleBusy||activeJob||preparing)return;
+ sampleBusy=true;preparing=true;syncSampleControls();
+ try{
+  for(const v of $("sampleResults").querySelectorAll("video")){v.pause();v.removeAttribute("src");v.load()}
+  await invoke("clear_samples");$("sampleResults").replaceChildren();sampleSession=null;$("sampleInterval").textContent="";$("sampleStatus").textContent="Comparison cleared.";$("samplePlayback").hidden=true;$<HTMLInputElement>("sampleSeek").value="0";
+ }catch(e){$("sampleStatus").textContent=String(e)}
+ finally{sampleBusy=false;preparing=false;syncSampleControls()}
+});
 function encodeEta(ms:number){const step=ms>=600_000?60_000:ms>=60_000?10_000:1_000;return "~"+fmt(Math.ceil(ms/step)*step)}
 async function pollJob(){try{
  const s=await invoke<JobStatus>("encode_status");
@@ -565,7 +694,7 @@ async function pollJob(){try{
  const running=s.state==="running",time=`Elapsed ${fmt(s.elapsedMs)}`+(running?` · ETA ${s.encodedMs>=s.totalMs?"Finalizing…":s.etaMs==null?"Calculating…":encodeEta(s.etaMs)}`:"");
  const size=`${s.state==="complete"?"Final output":s.state==="failed"||s.state==="cancelled"?"Output kept":s.state==="verifying"?"Output size":"Written"}: ${encodeSize(s.outputBytes)}`+(running?` · Estimated final size: ${s.projectedBytes==null?"Calculating…":"~"+encodeSize(s.projectedBytes)}`:"");
  status(`${s.state} · Timeline ${fmt(s.encodedMs)}/${fmt(s.totalMs)}\n${time}\n${size}\n${s.message}\n${s.directory}`);
- activeJob=["running","cancelling","verifying"].includes(s.state);$("cancel").hidden=s.state!=="running";if(activeJob)setTimeout(pollJob,750)
+ activeJob=["running","cancelling","verifying"].includes(s.state);syncSampleControls();$("cancel").hidden=s.state!=="running";if(activeJob)setTimeout(pollJob,750)
 }catch(e){status(e);setTimeout(pollJob,2000)}}
 $<HTMLInputElement>("name").onchange=e=>{project.name=(e.target as HTMLInputElement).value;change()};
 $<HTMLInputElement>("crf").onchange=e=>{const selected=project.encoder.selected,value=Math.min(51,Math.max(encoderControls[selected].min,Math.floor(Number((e.target as HTMLInputElement).value)||0)));if(selected==="cpu")project.crf=value;else project.encoder[selected].quality=value;change();renderEncoderSettings()};
@@ -619,7 +748,7 @@ function renderTrackSettings(){
  panel.append(text("p","The selected language is permanently rendered with a black outline and omitted from soft tracks; other languages remain selectable. Preview uses approximate browser styling; installed fonts, libass layout, source cropping and renderer metrics may differ."));
 
 }
-$("encodeSettings").onclick=()=>{renderEncoderSettings();renderTrackSettings();$<HTMLDialogElement>("encodeDialog").showModal();void refreshEncoders()};
+$("encodeSettings").onclick=()=>{renderEncoderSettings();renderTrackSettings();syncSampleControls();$<HTMLDialogElement>("encodeDialog").showModal();void refreshEncoders()};
 $("closeEncode").onclick=()=>$<HTMLDialogElement>("encodeDialog").close();
 $("omit").onclick=()=>menuAction(i=>{project.clips.splice(i,1);resetPreview();change()});
 document.addEventListener("pointerdown",e=>{if(!$("menu").contains(e.target as Node))$("menu").hidden=true});document.addEventListener("keydown",e=>{if(e.key==="Escape")$("menu").hidden=true});
@@ -639,7 +768,7 @@ $("mutePreview").onclick=()=>{project.previewMuted=!project.previewMuted;dirty=t
 $<HTMLSelectElement>("previewSubtitle").onchange=e=>{previewLanguage=(e.target as HTMLSelectElement).value;clearPreviewSubtitles();syncPreviewSubtitles()};
 $("fullscreenPreview").onclick=()=>void run(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await $("previewStage").requestFullscreen()});
 $("exitFullscreen").onclick=()=>void run(async()=>{if(document.fullscreenElement)await document.exitFullscreen()});
-document.addEventListener("fullscreenchange",()=>{const full=document.fullscreenElement===$("previewStage");$("fullscreenPreview").textContent=full?"Exit fullscreen":"Fullscreen";$("exitFullscreen").hidden=!full});
+document.addEventListener("fullscreenchange",()=>{const full=document.fullscreenElement===$("previewStage");$("fullscreenPreview").textContent=full?"Exit fullscreen":"Fullscreen";$("exitFullscreen").hidden=!full;requestAnimationFrame(syncBurnPreviewStyle)});
 video().onclick=toggleTimeline;
 $<HTMLInputElement>("playhead").oninput=e=>{if(!scrubbing){scrubbing=true;delete video().dataset.autoPlay;video().pause();renderPreviewCue()}position(Number((e.target as HTMLInputElement).value))};
 $<HTMLInputElement>("playhead").onchange=e=>{scrubbing=false;seekTo(Number((e.target as HTMLInputElement).value),timelinePlaying)};
@@ -681,32 +810,45 @@ void getCurrentWindow().onCloseRequested(async e=>{
 function compareVersion(a:string,b:string){const aa=a.split(".").map(Number),bb=b.split(".").map(Number);for(let i=0;i<3;i++){const n=(aa[i]||0)-(bb[i]||0);if(n)return n}return 0}
 function renderUpdateStatus(message:string){
  const available=!!update,manual=portable&&!portableUpdater;
+ const offer=$<HTMLButtonElement>("updateAvailable");offer.hidden=!available;offer.textContent=available?"Update available · v"+update!.version:"Update available";offer.disabled=updating;
  $("buildBadge").textContent=`v${installedVersion} · ${installedChannel}${available?" → v"+update!.version:""}`;
  $("buildBadge").classList.toggle("available",available);
  $("buildBadge").title="Installed v"+installedVersion+(available?" · v"+update!.version+" available":"")+" · Left-click: changelog · Right-click: check";
  $("updateOffer").textContent=message;
  $("changes").textContent=message+(available&&update?.body?"\n"+update.body:"");
  $("installedVersion").textContent="Installed: v"+installedVersion;
- for(const id of ["install","changelogInstall"]){const b=$<HTMLButtonElement>(id);b.hidden=!available||manual||!signedBuild;b.disabled=checking||updating}
+ for(const id of ["install","changelogInstall"]){const b=$<HTMLButtonElement>(id);b.hidden=!available||manual||!signedBuild;b.disabled=checking||updating||offerCheckFailed}
  for(const id of ["check","changelogCheck"])$<HTMLButtonElement>(id).disabled=!signedBuild||checking||updating;
 }
-async function checkUpdates(){
+async function checkUpdates(refreshNotes=true){
+ if(refreshNotes&&$<HTMLDialogElement>("changelogDialog").open)void loadChangelog(true);
  if(checking||updating||!signedBuild)return;
  checking=true;renderUpdateStatus("Checking for updates…");
- try{if(update){await update.close().catch(()=>{});update=null}update=await check();
+ try{
+  const previous=update;
+  update=await check();offerCheckFailed=false;
+  if(previous)await previous.close().catch(()=>{});
   renderUpdateStatus(update?`v${update.version} available${portable&&!portableUpdater?" · manual portable ZIP":""}`:"You’re up to date.");
- }catch(e){renderUpdateStatus("Update check unavailable: "+String(e))}
- finally{checking=false;for(const id of ["check","changelogCheck"])$<HTMLButtonElement>(id).disabled=!signedBuild||updating;for(const id of ["install","changelogInstall"])$<HTMLButtonElement>(id).disabled=updating}
+ }catch(e){offerCheckFailed=true;renderUpdateStatus("Update check unavailable: "+String(e)+(update?` · Last offered: v${update.version} · Check again before installing`:""))}
+ finally{checking=false;for(const id of ["check","changelogCheck"])$<HTMLButtonElement>(id).disabled=!signedBuild||updating;for(const id of ["install","changelogInstall"])$<HTMLButtonElement>(id).disabled=updating||offerCheckFailed}
  renderChangelog();
 }
 function renderChangelog(){
  const container=$("changelogList");container.replaceChildren();
  const onlyNew=$<HTMLInputElement>("onlyNew").checked;
- const list=releases.filter(r=>(installedChannel!=="stable"||!r.prerelease||r.version===installedVersion)&&(!onlyNew||compareVersion(r.version,installedVersion)>=0)).sort((a,b)=>compareVersion(b.version,a.version));
+ const notes=[...releases];
+ // The platform's updater feed can arrive before GitHub's releases API, or the
+ // API may be rate-limited. Display the offered notes without inventing an install.
+ if(update&&compareVersion(update.version,installedVersion)>0){
+  const i=notes.findIndex(r=>r.version===update!.version);
+  if(i<0)notes.push({version:update.version,date:update.date??"",title:"Available update",body:update.body??"",prerelease:installedChannel==="nightly"});
+  else if(!notes[i].body&&update.body)notes[i]={...notes[i],body:update.body};
+ }
+ const list=notes.filter(r=>(installedChannel!=="stable"||!r.prerelease||r.version===installedVersion||r.version===update?.version)&&(!onlyNew||compareVersion(r.version,installedVersion)>=0)).sort((a,b)=>compareVersion(b.version,a.version));
  for(const r of list){
   const comparison=compareVersion(r.version,installedVersion),entry=document.createElement("article");entry.className="releaseEntry"+(comparison===0?" current":comparison>0?" newer":"");
   const header=document.createElement("div");header.className="row wrap releaseHead";header.append(text("strong","v"+r.version),text("small",r.prerelease?"nightly":"stable"));
-  if(comparison===0)header.append(text("span","Installed"));else if(comparison>0)header.append(text("span","Not installed"));
+  if(comparison===0)header.append(text("span","Installed"));else if(comparison>0)header.append(text("span",r.version===update?.version?"Update available · Not installed":"Not installed"));
   header.append(text("small",r.date.slice(0,10)),button("GitHub ↗",()=>void run(async()=>{await invoke("open_release",{version:r.version})})));entry.append(header,text("h3",r.title||"Release notes"),text("pre",r.body||"No notes"));container.append(entry);
  }
  $("olderReleases").hidden=!historyMore;$<HTMLButtonElement>("olderReleases").disabled=historyLoading;
@@ -722,10 +864,10 @@ async function loadChangelog(reset=false){
 }
 function openChangelog(){
  const dialog=$<HTMLDialogElement>("changelogDialog");if(!dialog.open)dialog.showModal();renderChangelog();
- if(!historyPage)void loadChangelog();void checkUpdates();
+ void loadChangelog(true);void checkUpdates(false);
 }
 async function installUpdate(){
- if(!update||updating||checking||activeJob||preparing||saving||importing||downloadingTools)return;
+ if(!update||offerCheckFailed||updating||checking||activeJob||preparing||saving||importing||downloadingTools)return;
  if(portable&&!portableUpdater)return;
  const offer=update;
  if(!await ask(`Install signed version ${offer.version} and restart?${dirty?" Your project will be saved first.":""}`))return;
@@ -746,7 +888,7 @@ void listen<{message:string;downloaded:number;total:number|null}>("portable-upda
  if(payload.total)p.value=payload.downloaded/payload.total*100;else p.removeAttribute("value");
 });
 $<HTMLDialogElement>("updateProgress").oncancel=e=>e.preventDefault();
-$("buildBadge").onclick=openChangelog;$("buildBadge").oncontextmenu=e=>{e.preventDefault();void checkUpdates()};
+$("buildBadge").onclick=$("whatsNew").onclick=$("updateAvailable").onclick=openChangelog;$("buildBadge").oncontextmenu=e=>{e.preventDefault();void checkUpdates()};
 $("closeChangelog").onclick=()=>$<HTMLDialogElement>("changelogDialog").close();
 $<HTMLInputElement>("onlyNew").onchange=renderChangelog;$("olderReleases").onclick=()=>void loadChangelog();
 $("check").onclick=$("changelogCheck").onclick=()=>void checkUpdates();

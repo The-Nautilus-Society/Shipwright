@@ -5,6 +5,7 @@ pub struct MediaState {
     pub data: PathBuf,
     pub portable: bool,
     pub thumbnails: Arc<Mutex<()>>,
+    pub samples: Arc<Mutex<()>>,
     pub previews: tempfile::TempDir,
 }
 pub fn portable_dir() -> Option<PathBuf> {
@@ -16,7 +17,7 @@ pub fn init(data: PathBuf, portable: bool) -> std::io::Result<MediaState> {
     fs::create_dir_all(data.join("projects"))?;
     fs::create_dir_all(data.join("cache/thumbs"))?;
     let previews = tempfile::Builder::new().prefix("preview-").tempdir_in(data.join("cache"))?;
-    Ok(MediaState { data, portable, thumbnails: Arc::new(Mutex::new(())), previews })
+    Ok(MediaState { data, portable, thumbnails: Arc::new(Mutex::new(())), samples: Arc::new(Mutex::new(())), previews })
 }
 pub fn command(tool: &str) -> Command {
     let mut cmd = Command::new(if tool.trim().is_empty() { "ffmpeg" } else { tool });
@@ -116,7 +117,7 @@ mod tests{
         assert!(fs::metadata(&thumb).unwrap().len()>0);
         assert_eq!(thumbnail(&source,2000,&cache,"not-an-ffmpeg-binary").unwrap(),thumb);
         let clips=crate::project::import_dir(tmp.path(),"ffprobe").unwrap().clips;
-        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
         let crop=detect(&p,"ffmpeg").unwrap().crop.unwrap();
         assert_eq!(crop,Crop{width:64,height:48,x:0,y:8});
         p.tracks.audio_language="jpn".into();p.tracks.hard_subtitle_language="eng".into();

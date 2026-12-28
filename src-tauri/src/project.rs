@@ -78,11 +78,63 @@ pub struct TrackMetadata {
     pub subtitle_languages:BTreeMap<String,String>,
     pub burn_in:SubtitleBurnIn,
 }
+/// A normalized, validated source/output CFR target. Keep exact rational values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from="String",into="String")]
+pub struct FrameRate(u64,u64);
+impl Default for FrameRate {fn default()->Self {Self(60,1)}}
+impl TryFrom<String> for FrameRate {
+    type Error=String;
+    fn try_from(value:String)->Result<Self>{Self::parse(&value)}
+}
+impl From<FrameRate> for String {fn from(rate:FrameRate)->Self{rate.as_str()}}
+impl FrameRate {
+    pub const F24:Self=Self(24,1);
+    pub const F25:Self=Self(25,1);
+    pub const F30:Self=Self(30,1);
+    pub const F50:Self=Self(50,1);
+    pub const F60:Self=Self(60,1);
+    pub const F120:Self=Self(120,1);
+    pub const F23976:Self=Self(24000,1001);
+    pub const F2997:Self=Self(30000,1001);
+    pub const F5994:Self=Self(60000,1001);
+    pub fn parse(s:&str)->Result<Self> {
+        let invalid=||"Source nominal frame rate is unknown or outside the supported exact 1–240 fps range. Choose an explicit output rate.".to_owned();
+        let (num,den)=s.split_once('/').ok_or_else(invalid)?;
+        if num.is_empty()||den.is_empty()||!num.bytes().all(|b|b.is_ascii_digit())||!den.bytes().all(|b|b.is_ascii_digit()){return Err(invalid())}
+        let(mut n,mut d)=(num.parse::<u64>().map_err(|_|invalid())?,den.parse::<u64>().map_err(|_|invalid())?);
+        if n==0||d==0||n>u32::MAX as u64||d>u32::MAX as u64{return Err(invalid())}
+        let(mut a,mut b)=(n,d);while b!=0{let r=a%b;a=b;b=r}
+        n/=a;d/=a;
+        if n<d||n>240*d||n>1_000_000||d>1_000_000{return Err(invalid())}
+        Ok(Self(n,d))
+    }
+    pub fn as_str(self)->String {format!("{}/{}",self.0,self.1)}
+    pub fn ratio(self)->(u64,u64) {(self.0,self.1)}
+    pub fn timeline_units(self,ms:u64)->Result<u64> {
+        let(n,d)=self.ratio();
+        ms.checked_mul(n).and_then(|x|x.checked_add(500*d)).map(|x|x/(1000*d)).ok_or("Timeline duration overflow".into())
+    }
+    fn cut_units(self,ms:u64)->Result<u64> {
+        let(n,d)=self.ratio();
+        ms.checked_mul(n).map(|x|x.div_ceil(1000*d)).ok_or("Trim offset overflow".into())
+    }
+    pub fn label(self)->String {
+        match self {Self::F23976=>"23.976 (24000/1001)".into(),Self::F2997=>"29.97 (30000/1001)".into(),Self::F5994=>"59.94 (60000/1001)".into(),Self(n,1)=>n.to_string(),_=>self.as_str()}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum OriginalRate {Original}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(untagged)]
+pub enum OutputFps {Original(OriginalRate),Fixed(FrameRate)}
+impl Default for OutputFps {fn default()->Self{Self::Fixed(FrameRate::default())}}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct Project {
     pub version: u32, pub name: String, pub clips: Vec<Clip>,
-    pub crf: u8, pub preset: String, pub crop: Option<Crop>,
+    pub crf: u8, pub preset: String, #[serde(default)] pub output_fps: OutputFps, pub crop: Option<Crop>,
     #[serde(default = "default_muted")] pub preview_muted: bool,
     #[serde(default)] pub tracks: TrackMetadata,
     #[serde(default)] pub encoder: crate::encoders::EncoderSettings,
@@ -92,9 +144,19 @@ fn language_code(s:&str)->bool{s.len()==3&&s.bytes().all(|b|b.is_ascii_lowercase
 fn optional_language(s:&str)->bool{s.is_empty()||language_code(s)}
 #[derive(Clone, Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct ExportJob { pub directory: String, pub args: Vec<String>, pub duration_ms: u64, pub languages: Vec<String>, #[serde(skip)] pub expected_frames: Option<u64> }
+pub struct ExportJob { pub directory: String, pub args: Vec<String>, pub duration_ms: u64, pub languages: Vec<String>, pub output_fps: FrameRate, #[serde(skip)] pub expected_frames: Option<u64> }
 
 impl Project {
+    pub fn resolved_output_fps(&self)->Result<FrameRate> {
+        if let OutputFps::Fixed(rate)=self.output_fps{return Ok(rate)}
+        let mut rates=self.clips.iter().map(|c| {
+            let source=c.streams.iter().find(|s|s.codec_type=="video").and_then(|s|s.r_frame_rate.as_deref()).unwrap_or("");
+            FrameRate::parse(source).map_err(|e|format!("{}: {e}",c.label))
+        });
+        let first=rates.next().ok_or("Import clips to use the original nominal frame rate.")??;
+        for rate in rates{if rate?!=first{return Err("Clips have different nominal frame rates. Choose an explicit output frame rate.".into())}}
+        Ok(first)
+    }
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 || self.crf > 51 || !["medium","slow","slower","fast"].contains(&self.preset.as_str()) { return Err("Unsupported project version or encoding configuration".into()); }
         self.encoder.validate()?;
@@ -349,6 +411,9 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
     p.validate()?; validate_streams(p)?;
     if !directory.is_absolute() || !directory.is_dir() { return Err("Select an existing output directory".into()); }
     let trimmed=p.clips.iter().any(Clip::is_trimmed);
+    let rate=p.resolved_output_fps()?;
+    let fps=rate.as_str();
+    let (fps_num,fps_den)=rate.ratio();
     let mut concat="ffconcat version 1.0\n".to_owned();
     let mut graph=String::new();
     let mut inputs=Vec::new();
@@ -383,13 +448,14 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
                 escape_concat(&clip.path)?;
                 let i=inputs.len();
                 inputs.push(clip.path.clone());
-                let frames=timeline_units(next,60)?-timeline_units(cursor,60)?;
+                let frames=rate.timeline_units(next)?-rate.timeline_units(cursor)?;
                 if frames==0{return Err("A clip occurrence is shorter than one output frame; adjust the trim.".into())}
-                let start_frame=cut_units(clip.trim_start_ms,60)?;
-                let end_frame=cut_units(clip.trim_end(),60)?;
-                // Resample before trimming, so even lower-frame-rate inputs have a 60 fps sampling grid.
+                let start_frame=rate.cut_units(clip.trim_start_ms)?;
+                let end_frame=rate.cut_units(clip.trim_end())?;
+                if end_frame<=start_frame {return Err(format!("Trim for {} contains no frame at {} fps. Extend the trim or select a higher output frame rate.",clip.label,rate.label()))}
+                // Resample before trimming, so even lower-frame-rate inputs have the requested CFR sampling grid.
                 // At most two cloned boundary frames cover rounding without extending source content past the cut.
-                graph.push_str(&format!("[{i}:v:0]fps=60:start_time=0,trim=start_frame={start_frame}:end_frame={end_frame},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/(60*TB)[v{i}];\n"));
+                graph.push_str(&format!("[{i}:v:0]fps={fps}:start_time=0,trim=start_frame={start_frame}:end_frame={end_frame},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/(({fps})*TB)[v{i}];\n"));
                 if let Some(rate)=sample_rate {
                     let samples=timeline_units(next,rate)?-timeline_units(cursor,rate)?;
                     let start_sample=cut_units(clip.trim_start_ms,rate)?;
@@ -474,12 +540,12 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         args.extend(["-map".into(),format!("{}:s:0",i+metadata_index+1),format!("-metadata:s:s:{i}"),format!("language={lang}"),format!("-disposition:s:{i}"),disposition.into()]);
         languages.push(lang.to_owned());
     }
-    let mut filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps=60",c.width,c.height,c.x,c.y)} else {"fps=60".into()};
+    let mut filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps={fps}",c.width,c.height,c.x,c.y)} else {format!("fps={fps}")};
     if burning {filter.push(',');filter.push_str(&burn.filter()?);}
     let mut video_args=p.encoder.video_args(filter,p.crf,&p.preset);
     if trimmed {
         for i in 0..inputs.len(){graph.push_str(&format!("[v{i}]"));}
-        graph.push_str(&format!("concat=n={}:v=1:a=0,setpts=N/(60*TB),{}[outv]",inputs.len(),video_args[1]));
+        graph.push_str(&format!("concat=n={}:v=1:a=0,settb={fps_den}/{fps_num},setpts=N,{}[outv]",inputs.len(),video_args[1]));
         if audio.is_some(){
             graph.push_str(";\n");
             for i in 0..inputs.len(){graph.push_str(&format!("[a{i}]"));}
@@ -496,12 +562,83 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
     fs::write(dir.join("ffmpeg-args.json"),serde_json::to_vec_pretty(&args).map_err(err)?).map_err(err)?;
     fs::write(dir.join("run.ps1"),"param([string]$FFmpeg='ffmpeg')\nPush-Location -LiteralPath $PSScriptRoot\ntry { $encodeArgs = Get-Content -Raw -LiteralPath 'ffmpeg-args.json' | ConvertFrom-Json; & $FFmpeg @encodeArgs; if ($LASTEXITCODE -ne 0) { throw ('FFmpeg failed: '+$LASTEXITCODE) } } finally { Pop-Location }\n").map_err(err)?;
     let dir=folder.keep();
-    Ok(ExportJob{directory:dir.to_string_lossy().into_owned(),args,duration_ms:cursor,languages,expected_frames:if trimmed{Some(timeline_units(cursor,60)?)}else{None}})
+    Ok(ExportJob{directory:dir.to_string_lossy().into_owned(),args,duration_ms:cursor,languages,output_fps:rate,expected_frames:if trimmed{Some(rate.timeline_units(cursor)?)}else{None}})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn selectable_output_frame_rates(){
+        assert!(serde_json::from_str::<FrameRate>("\"1/0\"").is_err());
+        assert_eq!(FrameRate::F2997.timeline_units(1551).unwrap(),46);
+        assert_eq!(FrameRate::F5994.timeline_units(1001000).unwrap(),60000);
+        if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err(){return}
+        let tmp=tempfile::tempdir().unwrap();
+        let source=tmp.path().join("synthetic.mp4");
+        let made=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=black:s=64x64:r=120:d=1","-f","lavfi","-i","sine=frequency=440:duration=1","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-shortest"]).arg(&source).output().unwrap();
+        assert!(made.status.success(),"{}",String::from_utf8_lossy(&made.stderr));
+        fs::write(tmp.path().join("synthetic.eng.srt"),"1\n00:00:00,250 --> 00:00:00,500\nTest\n").unwrap();
+        let mut p=Project{version:1,name:"FPS".into(),clips:import_dir(tmp.path(),"ffprobe").unwrap().clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let mut old=serde_json::to_value(&p).unwrap();old.as_object_mut().unwrap().remove("outputFps");
+        assert_eq!(serde_json::from_value::<Project>(old).unwrap().output_fps,OutputFps::Fixed(FrameRate::F60));
+        assert_eq!(serde_json::from_str::<OutputFps>("\"original\"").unwrap(),OutputFps::Original(OriginalRate::Original));
+        assert_eq!(serde_json::to_string(&OutputFps::Original(OriginalRate::Original)).unwrap(),"\"original\"");
+        p.output_fps=OutputFps::Original(OriginalRate::Original);
+        assert_eq!(p.resolved_output_fps().unwrap(),FrameRate::F120);
+        let original=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+        assert_eq!(original.output_fps,FrameRate::F120);
+        for (source_rate,expected) in [("120000/2000",Some(FrameRate::F60)),("60000/1001",Some(FrameRate::F5994)),("48/1",Some(FrameRate(48,1))),("0/0",None),("241/1",None)] {
+            let mut sample=p.clone();
+            sample.clips[0].streams.iter_mut().find(|s|s.codec_type=="video").unwrap().r_frame_rate=Some(source_rate.into());
+            assert_eq!(sample.resolved_output_fps().ok(),expected);
+        }
+        let mut mixed=p.clone();
+        let mut different=mixed.clips[0].clone();different.streams.iter_mut().find(|s|s.codec_type=="video").unwrap().r_frame_rate=Some("60/1".into());
+        mixed.clips.push(different);assert!(mixed.resolved_output_fps().is_err());
+        let mut empty=p.clone();empty.clips.clear();assert!(empty.resolved_output_fps().is_err());
+        for rate in [FrameRate::F24,FrameRate::F25,FrameRate::F30,FrameRate::F50,FrameRate::F60,FrameRate::F120,FrameRate::F23976,FrameRate::F2997,FrameRate::F5994] {
+            p.output_fps=OutputFps::Fixed(rate);
+            for trimmed in [false,true] {
+                let c=&mut p.clips[0];c.repeats=if trimmed {3}else{1};c.trim_start_ms=if trimmed {125}else{0};c.trim_end_ms=if trimmed {Some(642)}else{None};
+                let job=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+                let output=Path::new(&job.directory).join("output.mp4");
+                let mut args=job.args.clone();let end=args.len()-1;
+                args.splice(end..end,["-x265-params".to_owned(),"pools=1:frame-threads=1:log-level=error".to_owned()]);
+                let run=Command::new("ffmpeg").current_dir(&job.directory).args(["-v","error","-nostdin"]).args(&args).output().unwrap();
+                assert!(run.status.success(),"{} {}",rate.as_str(),String::from_utf8_lossy(&run.stderr));
+                assert_eq!(job.output_fps,rate);
+                let frames=rate.timeline_units(job.duration_ms).unwrap();
+                crate::encoders::verify_main10_rate(&output,"ffprobe",rate,Some(frames)).unwrap();
+                let (duration,streams)=probe(&output,"ffprobe").unwrap();
+                assert!(duration.abs_diff(job.duration_ms)<=50);
+                assert!(streams.iter().any(|v|v.codec_type=="audio"));
+                assert!(streams.iter().any(|v|v.codec_type=="subtitle"));
+                if trimmed {
+                    let metadata=fs::read_to_string(Path::new(&job.directory).join("chapters.ffmetadata")).unwrap();
+                    let cues=fs::read_to_string(Path::new(&job.directory).join("subtitles-eng.srt")).unwrap();
+                    assert!(metadata.contains("START=0\nEND=1551"));
+                    assert!(cues.contains("00:00:00,642 --> 00:00:00,892"));
+                }
+            }
+        }
+    }
+    #[test] fn original_rate_real_export(){
+        if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err(){return}
+        for rate in [FrameRate::F120,FrameRate::F5994,FrameRate(48,1)] {
+            let tmp=tempfile::tempdir().unwrap();
+            let input=tmp.path().join("synthetic.mp4");
+            let generated=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i",&format!("color=blue:s=64x64:r={}:d=1",rate.as_str()),"-c:v","libx264","-pix_fmt","yuv420p"]).arg(&input).output().unwrap();
+            assert!(generated.status.success());
+            let p=Project{version:1,name:"Original".into(),clips:import_dir(tmp.path(),"ffprobe").unwrap().clips,crf:20,preset:"fast".into(),output_fps:OutputFps::Original(OriginalRate::Original),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+            assert_eq!(p.resolved_output_fps().unwrap(),rate);
+            let job=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+            let mut args=job.args.clone();let end=args.len()-1;
+            args.splice(end..end,["-x265-params".to_owned(),"pools=1:frame-threads=1:log-level=error".to_owned()]);
+            let run=Command::new("ffmpeg").current_dir(&job.directory).args(["-v","error","-nostdin"]).args(&args).output().unwrap();
+            assert!(run.status.success(),"{}",String::from_utf8_lossy(&run.stderr));
+            crate::encoders::verify_main10_rate(&Path::new(&job.directory).join("output.mp4"),"ffprobe",rate,Some(rate.timeline_units(job.duration_ms).unwrap())).unwrap();
+        }
+    }
     #[test] fn burn_in_real_export(){
         if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err(){return}
         let tmp=tempfile::tempdir().unwrap();
@@ -511,7 +648,7 @@ mod tests {
         fs::write(tmp.path().join("burn.eng.srt"),"1\n00:00:00,250 --> 00:00:00,750\nTEST\n").unwrap();
         fs::write(tmp.path().join("burn.zho.srt"),"1\n00:00:00,250 --> 00:00:00,750\nOther language\n").unwrap();
         let clips=import_dir(tmp.path(),"ffprobe").unwrap().clips;
-        let mut p=Project{version:1,name:"Burn".into(),clips,crf:20,preset:"fast".into(),crop:Some(Crop{width:300,height:160,x:10,y:10}),preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let mut p=Project{version:1,name:"Burn".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:Some(Crop{width:300,height:160,x:10,y:10}),preview_muted:true,tracks:Default::default(),encoder:Default::default()};
         p.clips[0].repeats=2;
         p.tracks.burn_in=SubtitleBurnIn{language:"eng".into(),font_family:"Arial".into(),font_size:32,color:"#ffffff".into()};
         assert!(export(&p,tmp.path(),"shipwright-missing-burn-in-ffmpeg","ffprobe").err().unwrap().contains("subtitle burn-in support"));
@@ -600,7 +737,7 @@ mod tests {
             fs::write(tmp.path().join("first.eng.srt"),"1\n00:00:00,010 --> 00:00:00,100\nExcluded\n\n2\n00:00:00,100 --> 00:00:00,200\nStart overlap\n\n3\n00:00:00,600 --> 00:00:00,900\nEnd overlap\n").unwrap();
             fs::write(tmp.path().join("second.eng.srt"),"1\n00:00:00,250 --> 00:00:00,500\nSecond\n").unwrap();
             let clips=import_dir(tmp.path(),"ffprobe").unwrap().clips;
-            let mut p=Project{version:1,name:"Trimmed".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+            let mut p=Project{version:1,name:"Trimmed".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
             assert_eq!(p.clips.len(),2);
             assert!(!p.clips[0].is_trimmed());
             let mut old=serde_json::to_value(&p).unwrap();
@@ -719,7 +856,7 @@ mod tests {
         assert_eq!(report.clips.len(),2);assert_eq!(report.errors.len(),1);
         assert_eq!(import_files(vec![second], "ffprobe").unwrap().clips.len(),1);
         assert_eq!(clips.len(),1); clips[0].repeats=2;
-        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
         let subtitle_path=tmp.path().join("clip.eng.srt");let good=fs::read(&subtitle_path).unwrap();
         fs::write(&subtitle_path,"1\n00:00:00,200 --> 00:00:09,000\nOut of range\n").unwrap();
         let error=export(&p,tmp.path(),"ffmpeg","ffprobe").err().unwrap();assert!(error.contains("clip.eng.srt")&&error.contains("Cue 1")&&error.contains("00:00:09,000"));

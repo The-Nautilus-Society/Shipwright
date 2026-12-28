@@ -27,6 +27,7 @@ jobs:
         run: |
           npm install --no-save --prefix "$RUNNER_TEMP/shipwright-preview-driver" playwright@1.62.1
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" NODE_PATH="$RUNNER_TEMP/shipwright-preview-driver/node_modules" SHIPWRIGHT_PREVIEW_SCREENSHOT="$RUNNER_TEMP/shipwright-preview.png" node scripts/preview-subtitles.test.cjs
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" NODE_PATH="$RUNNER_TEMP/shipwright-preview-driver/node_modules" node scripts/update-changelog.test.cjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,6 +1,7 @@
 mod project;
 mod media;
 mod encoding;
+mod samples;
 mod encoders;
 mod identity;
 mod tools;
@@ -94,11 +95,11 @@ async fn preview_subtitles(app:AppHandle,path:String,duration_ms:u64,trim_start_
     tauri::async_runtime::spawn_blocking(move||project::preview_subtitle_cues(Path::new(&path),duration_ms,trim_start_ms,trim_end_ms)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn detect_encoders(state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,ffmpeg:String,ffprobe:String,force:bool)->Result<Vec<encoders::EncoderCapability>,String>{
+async fn detect_encoders(state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,ffmpeg:String,ffprobe:String,output_fps:project::FrameRate,force:bool)->Result<Vec<encoders::EncoderCapability>,String>{
     let ffmpeg=tools::resolve(&state.data,&ffmpeg);
     let ffprobe=tools::resolve(&state.data,&ffprobe);
     let cache=cache.inner().clone();
-    tauri::async_runtime::spawn_blocking(move||cache.detect(&ffmpeg,&ffprobe,force)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move||cache.detect(&ffmpeg,&ffprobe,output_fps,force)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn export_job(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,project: Project, directory: String, ffmpeg:String,ffprobe: String) -> Result<ExportJob, String> {
@@ -107,12 +108,46 @@ async fn export_job(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>
     let cache=cache.inner().clone();
     let (job,ffmpeg,ffprobe)=tauri::async_runtime::spawn_blocking(move ||{
         project.validate()?;
-        cache.require(project.encoder.selected,&ffmpeg,&ffprobe)?;
+        cache.require(project.encoder.selected,&ffmpeg,&ffprobe,project.resolved_output_fps()?)?;
         let job=project::export(&project,Path::new(&directory),&ffmpeg,&ffprobe)?;
         Ok::<_,String>((job,ffmpeg,ffprobe))
     }).await.map_err(|e|e.to_string())??;
     runner.remember(job.clone(),&ffmpeg,&ffprobe)?;
     Ok(job)
+}
+#[tauri::command]
+async fn start_sample(app:AppHandle,state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,project:Project,start_ms:u64,length_ms:u64,selected_clip:Option<usize>,ffmpeg:String,ffprobe:String)->Result<samples::SampleJob,String>{
+    for clip in &project.clips{
+        for path in std::iter::once(&clip.path).chain(clip.subtitles.iter().map(|s|&s.path)){
+            if !app.asset_protocol_scope().is_allowed(Path::new(path)){return Err("Sample source is not in an approved project or file selection.".into())}
+        }
+    }
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);let ffprobe=tools::resolve(&state.data,&ffprobe);
+    let app=app.clone();let cache=cache.inner().clone();let dir=state.previews.path().to_path_buf();let lock=state.samples.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=lock.lock().map_err(|e|e.to_string())?;
+        samples::start(&app.state::<encoding::Runner>(),&cache,&project,&dir,&ffmpeg,&ffprobe,start_ms,length_ms,selected_clip)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn sample_result(app:AppHandle,state:State<'_,MediaState>,directory:String,ffmpeg:String,ffprobe:String)->Result<samples::SampleMedia,String>{
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);let ffprobe=tools::resolve(&state.data,&ffprobe);
+    let dir=state.previews.path().to_path_buf();let lock=state.samples.clone();let handle=app.clone();
+    let result=tauri::async_runtime::spawn_blocking(move||{
+        let _guard=lock.lock().map_err(|e|e.to_string())?;
+        samples::result(&handle.state::<encoding::Runner>(),&dir,&ffmpeg,&ffprobe,Path::new(&directory))
+    }).await.map_err(|e|e.to_string())??;
+    approve(&app,Path::new(&result.video))?;
+    if let Some(frame)=&result.frame{approve(&app,Path::new(frame))?;}
+    Ok(result)
+}
+#[tauri::command]
+async fn clear_samples(app:AppHandle,state:State<'_,MediaState>)->Result<(),String>{
+    let dir=state.previews.path().to_path_buf();let lock=state.samples.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=lock.lock().map_err(|e|e.to_string())?;
+        samples::clear(&app.state::<encoding::Runner>(),&dir)
+    }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 fn start_encode(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>,ffmpeg:String,ffprobe:String)->Result<(),String>{runner.start(&tools::resolve(&state.data,&ffmpeg),&tools::resolve(&state.data,&ffprobe))}
@@ -190,6 +225,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, detect_encoders, download_media_tools, save_project, cancel_project_save, load_project, preview_subtitles, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, detect_encoders, download_media_tools, save_project, cancel_project_save, load_project, preview_subtitles, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, start_sample, sample_result, clear_samples, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }

@@ -5,8 +5,10 @@ export type LoopGroup = {start:number;end:number}; // end is exclusive
 function angleVariant(path:string){
  const slash=Math.max(path.lastIndexOf("/"),path.lastIndexOf("\\")),name=path.slice(slash+1),dot=name.lastIndexOf(".");
  const stem=dot>0?name.slice(0,dot):name;
- const match=stem.match(/^(.*?)(?:^|[\s_.-])loop[\s_.-]*([a-z])([\s_.-].*)?$/i);
- if(!match)return null;
+ // Accept both separated names and numbered scene prefixes, e.g. X02loop_a,
+ // X04bloop_a. Do not match the word "loop" embedded in ordinary words.
+ const match=stem.match(/^(.*?)loop[\s_.-]*([a-z])([\s_.-].*)?$/i);
+ if(!match||(match[1]&&!/[\s_.-]$|\d[a-z]?$/i.test(match[1])))return null;
  const normalize=(part:string)=>part.toLowerCase().replace(/[\s_.-]+/g," ").trim();
  return {key:JSON.stringify([path.slice(0,slash+1),normalize(match[1]),normalize(match[3]??""),dot>0?name.slice(dot).toLowerCase():""]),angle:match[2].toLowerCase().charCodeAt(0)-97};
 }

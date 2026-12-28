@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::project::FrameRate;
+
 type Result<T> = std::result::Result<T, String>;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 256 * 1024;
@@ -129,14 +131,14 @@ pub struct EncoderCapability {
 
 #[derive(Clone, Default)]
 pub struct EncoderCache {
-    entries: Arc<Mutex<HashMap<(String, String), Vec<EncoderCapability>>>>,
+    entries: Arc<Mutex<HashMap<(String, String, FrameRate), Vec<EncoderCapability>>>>,
 }
 impl EncoderCache {
     fn get_or_probe(
-        &self, ffmpeg: &str, ffprobe: &str, force: bool,
+        &self, ffmpeg: &str, ffprobe: &str, rate: FrameRate, force: bool,
         probe: impl FnOnce() -> Vec<EncoderCapability>,
     ) -> Result<Vec<EncoderCapability>> {
-        let key = (ffmpeg.to_owned(), ffprobe.to_owned());
+        let key = (ffmpeg.to_owned(), ffprobe.to_owned(), rate);
         if !force {
             if let Some(saved) = self.entries.lock().map_err(|e| e.to_string())?.get(&key).cloned() {
                 return Ok(saved);
@@ -147,17 +149,17 @@ impl EncoderCache {
         self.entries.lock().map_err(|e| e.to_string())?.insert(key, result.clone());
         Ok(result)
     }
-    pub fn detect(&self, ffmpeg: &str, ffprobe: &str, force: bool) -> Result<Vec<EncoderCapability>> {
-        self.get_or_probe(ffmpeg, ffprobe, force, || detect(ffmpeg, ffprobe))
+    pub fn detect(&self, ffmpeg: &str, ffprobe: &str, rate: FrameRate, force: bool) -> Result<Vec<EncoderCapability>> {
+        self.get_or_probe(ffmpeg, ffprobe, rate, force, || detect(ffmpeg, ffprobe, rate))
     }
-    pub fn require(&self, encoder: Encoder, ffmpeg: &str, ffprobe: &str) -> Result<()> {
-        let result = self.detect(ffmpeg, ffprobe, false)?;
+    pub fn require(&self, encoder: Encoder, ffmpeg: &str, ffprobe: &str, rate: FrameRate) -> Result<()> {
+        let result = self.detect(ffmpeg, ffprobe, rate, false)?;
         if result.iter().any(|status| status.encoder == encoder && status.available) {
             return Ok(());
         }
         let reason = result.iter().find(|r| r.encoder == encoder)
             .and_then(|r| r.reason.as_deref()).unwrap_or("Could not initialize encoder");
-        Err(format!("{} is unavailable: {reason}. Recheck encoders or explicitly choose another encoder.", encoder.label()))
+        Err(format!("{} is unavailable at {} fps: {reason}. Recheck encoders or explicitly choose another encoder or frame rate.", encoder.label(), rate.label()))
     }
 }
 
@@ -242,33 +244,33 @@ fn collect_capabilities(
     }).collect()
 }
 
-fn detect(ffmpeg: &str, ffprobe: &str) -> Vec<EncoderCapability> {
+fn detect(ffmpeg: &str, ffprobe: &str, rate: FrameRate) -> Vec<EncoderCapability> {
     let mut command = crate::media::command(ffmpeg);
     command.args(["-hide_banner", "-encoders"]);
     match bounded(command, PROBE_TIMEOUT) {
-        Ok(listed) => collect_capabilities(&listed, |encoder| initialize(encoder, ffmpeg, ffprobe)),
+        Ok(listed) => collect_capabilities(&listed, |encoder| initialize(encoder, ffmpeg, ffprobe, rate)),
         Err(reason) => Encoder::ALL.into_iter().map(|encoder| EncoderCapability {
             encoder, available: false, reason: Some(reason.clone()),
         }).collect(),
     }
 }
 
-fn initialize(encoder: Encoder, ffmpeg: &str, ffprobe: &str) -> Result<()> {
+fn initialize(encoder: Encoder, ffmpeg: &str, ffprobe: &str, rate: FrameRate) -> Result<()> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let output = dir.path().join("synthetic.mp4");
     let settings = EncoderSettings { selected: encoder, ..Default::default() };
     let mut command = crate::media::command(ffmpeg);
     command.args(["-nostdin", "-hide_banner", "-v", "error"])
         .args(settings.global_args())
-        .args(["-f", "lavfi", "-i", "color=c=blue:s=256x256:r=60:d=0.1", "-frames:v", "6", "-an"])
-        .args(settings.video_args("fps=60".into(), 20, "fast"));
+        .args(["-f", "lavfi", "-i", &format!("color=c=blue:s=256x256:r={}",rate.as_str()), "-frames:v", "6", "-an"])
+        .args(settings.video_args(format!("fps={}",rate.as_str()), 20, "fast"));
     if encoder == Encoder::Cpu {
         // Probe only: use a small thread pool, not the real export's settings.
         command.args(["-x265-params", "pools=1:frame-threads=1:log-level=error"]);
     }
     command.args(["-tag:v", "hvc1", "-n"]).arg(&output);
     bounded(command, PROBE_TIMEOUT)?;
-    verify_main10(&output, ffprobe)
+    verify_main10_rate(&output, ffprobe, rate, Some(6))
 }
 
 #[derive(Deserialize)]
@@ -277,9 +279,12 @@ struct ProbeOutput { streams: Vec<VideoProbe> }
 struct VideoProbe { codec_name: Option<String>, profile: Option<String>, pix_fmt: Option<String>, r_frame_rate: Option<String>, nb_frames: Option<String> }
 
 pub fn verify_main10(path: &Path, ffprobe: &str) -> Result<()> {
-    verify_main10_frames(path,ffprobe,None)
+    verify_main10_rate(path,ffprobe,FrameRate::default(),None)
 }
 pub fn verify_main10_frames(path: &Path, ffprobe: &str, expected_frames: Option<u64>) -> Result<()> {
+    verify_main10_rate(path,ffprobe,FrameRate::default(),expected_frames)
+}
+pub fn verify_main10_rate(path: &Path, ffprobe: &str, rate: FrameRate, expected_frames: Option<u64>) -> Result<()> {
     let mut command = crate::media::command(if ffprobe.trim().is_empty() { "ffprobe" } else { ffprobe });
     command.args(["-v", "error", "-select_streams", "v:0",
                   "-show_entries", "stream=codec_name,profile,pix_fmt,r_frame_rate,nb_frames", "-of", "json"]).arg(path);
@@ -289,9 +294,9 @@ pub fn verify_main10_frames(path: &Path, ffprobe: &str, expected_frames: Option<
         v.codec_name.as_deref() == Some("hevc")
         && v.profile.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("main 10"))
         && v.pix_fmt.as_deref() == Some("yuv420p10le")
-        && v.r_frame_rate.as_deref() == Some("60/1")
+        && v.r_frame_rate.as_deref().and_then(|s|FrameRate::parse(s).ok()) == Some(rate)
         && expected_frames.is_none_or(|n| v.nb_frames.as_deref().and_then(|s|s.parse().ok())==Some(n))
-    ) { Ok(()) } else { Err("Encoder output was not HEVC Main10, 10-bit, 60 fps with the expected frame count".into()) }
+    ) { Ok(()) } else { Err(format!("Encoder output was not HEVC Main10, 10-bit, {} fps with the expected frame count",rate.label())) }
 }
 
 #[cfg(test)]
@@ -338,10 +343,11 @@ mod tests {
         assert!(statuses[1].reason.as_deref().unwrap().contains("timed out"));
         assert!(!statuses[2].available);
         let cache = EncoderCache::default();
-        cache.get_or_probe("ffmpeg", "ffprobe", false, || statuses.clone()).unwrap();
-        cache.get_or_probe("ffmpeg", "ffprobe", false, || panic!("cached")).unwrap();
-        cache.get_or_probe("new-ffmpeg", "ffprobe", false, || Vec::new()).unwrap();
-        assert!(cache.get_or_probe("ffmpeg", "ffprobe", true, || Vec::new()).unwrap().is_empty());
+        cache.get_or_probe("ffmpeg", "ffprobe", FrameRate::F60, false, || statuses.clone()).unwrap();
+        cache.get_or_probe("ffmpeg", "ffprobe", FrameRate::F60, false, || panic!("cached")).unwrap();
+        cache.get_or_probe("new-ffmpeg", "ffprobe", FrameRate::F60, false, || Vec::new()).unwrap();
+        assert!(cache.get_or_probe("ffmpeg", "ffprobe", FrameRate::F120, false, || Vec::new()).unwrap().is_empty());
+        assert!(cache.get_or_probe("ffmpeg", "ffprobe", FrameRate::F60, true, || Vec::new()).unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -359,15 +365,15 @@ mod tests {
         if Command::new("ffmpeg").arg("-version").output().is_err()
             || Command::new("ffprobe").arg("-version").output().is_err() { return; }
         let cache=EncoderCache::default();
-        let capabilities=cache.detect("ffmpeg","ffprobe",false).unwrap();
+        let capabilities=cache.detect("ffmpeg","ffprobe",FrameRate::F60,false).unwrap();
         for capability in &capabilities {
             println!("{}: {} {}",capability.encoder.label(),capability.available,
                      capability.reason.as_deref().unwrap_or(""));
         }
         assert!(capabilities.iter().any(|c|c.encoder==Encoder::Cpu&&c.available));
         for unavailable in capabilities.iter().filter(|c|!c.available) {
-            assert!(cache.require(unavailable.encoder,"ffmpeg","ffprobe").is_err());
+            assert!(cache.require(unavailable.encoder,"ffmpeg","ffprobe",FrameRate::F60).is_err());
         }
-        cache.require(Encoder::Cpu,"ffmpeg","ffprobe").unwrap();
+        cache.require(Encoder::Cpu,"ffmpeg","ffprobe",FrameRate::F60).unwrap();
     }
 }
