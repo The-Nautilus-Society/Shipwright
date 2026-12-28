@@ -22,6 +22,7 @@ jobs:
       - run: npm ci
       - run: npm run tauri -- icon icon.svg
       - run: npm run build
+      - run: node --experimental-strip-types scripts/loop-groups.test.mjs
       - name: Preview subtitle browser regression
         run: |
           npm install --no-save --prefix "$RUNNER_TEMP/shipwright-preview-driver" playwright@1.62.1

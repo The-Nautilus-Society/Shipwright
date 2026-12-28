@@ -21,6 +21,7 @@ pub struct Clip {
     pub path: String, pub label: String, pub duration_ms: u64, pub repeats: u32,
     #[serde(default)] pub trim_start_ms: u64,
     #[serde(default)] pub trim_end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if="Option::is_none")] pub group_repeat_copy: Option<bool>,
     pub chapter: bool, pub streams: Vec<Stream>, pub subtitles: Vec<Subtitle>,
     #[serde(flatten)] pub identity:crate::identity::MediaIdentity,
     #[serde(default)] pub warnings: Vec<String>,
@@ -227,7 +228,7 @@ fn assemble_import(mut paths:Vec<PathBuf>,subs:Vec<PathBuf>,source_directory:Str
         let candidates:Vec<_>=subs.iter().filter(|s|s.parent()==p.parent()||p.parent().is_some_and(|d|is_upscaled(d)&&s.parent().is_some_and(|sd|sd.parent()==d.parent()&&sd.file_name().is_some_and(|n|n.eq_ignore_ascii_case("original"))))).cloned().collect();
         let (subtitles,warnings)=unique_subtitles(&p,&candidates);
         for sub in &subtitles {let key=subtitle_key(Path::new(&sub.path));matched.extend(candidates.iter().filter(|p|subtitle_key(p)==key).cloned());}
-        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(&p),duration_ms,repeats:1,trim_start_ms:0,trim_end_ms:None,chapter:true,streams,subtitles,warnings,identity:Default::default()});
+        clips.push(Clip{path:p.to_string_lossy().into_owned(),label:file_name(&p),duration_ms,repeats:1,trim_start_ms:0,trim_end_ms:None,group_repeat_copy:None,chapter:true,streams,subtitles,warnings,identity:Default::default()});
     }
     if clips.is_empty(){return Err(if errors.is_empty(){"No video clips in the selected folder or files.".into()}else{errors.join("\n")})}
     let unmatched_subtitles=subs.iter().filter(|p|!matched.contains(*p)).map(|p|p.to_string_lossy().into_owned()).collect();
@@ -251,13 +252,14 @@ fn stamp(ms: u64) -> String { format!("{:02}:{:02}:{:02},{:03}",ms/3_600_000,ms/
 fn parse_srt(text: &str, duration: u64) -> Result<Vec<(u64,u64,String)>> {
     let normalized=text.trim_start_matches('\u{feff}').replace("\r\n","\n").replace('\r',"\n");
     let mut cues=Vec::new();
-    for block in normalized.split("\n\n").filter(|s| !s.trim().is_empty()) {
+    for (i,block) in normalized.split("\n\n").filter(|s| !s.trim().is_empty()).enumerate() {
         let mut lines=block.lines();
-        let first=lines.next().ok_or("Empty subtitle block")?;
-        let timing=if first.contains("-->"){first}else{lines.next().ok_or("Missing subtitle timing")?};
-        let (a,b)=timing.split_once("-->").ok_or("Missing subtitle timing")?;
-        let a=parse_timestamp(a)?; let b=parse_timestamp(b.split_whitespace().next().ok_or("Missing subtitle end")?)?;
-        if a>=b || a>=duration || b>duration { return Err("Subtitle timing lies outside the clip; review before export.".into()) }
+        let cue=i+1;let context=|message:&str|format!("Cue {cue}: {message}");
+        let first=lines.next().ok_or_else(||context("Empty subtitle block"))?;
+        let timing=if first.contains("-->"){first}else{lines.next().ok_or_else(||context("Missing subtitle timing"))?};
+        let (a,b)=timing.split_once("-->").ok_or_else(||context("Missing subtitle timing"))?;
+        let a=parse_timestamp(a).map_err(|e|context(&e))?;let b=parse_timestamp(b.split_whitespace().next().ok_or_else(||context("Missing subtitle end"))?).map_err(|e|context(&e))?;
+        if a>=b || a>=duration || b>duration {return Err(context(&format!("{} --> {} is not a valid range within the source duration {}. Review the SRT timing before export.",stamp(a),stamp(b),stamp(duration))))}
         cues.push((a,b,lines.collect::<Vec<_>>().join("\n")));
     }
     Ok(cues)
@@ -328,8 +330,10 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         let mut languages=BTreeSet::new();
         let mut subtitles=Vec::new();
         for s in &clip.subtitles {
-            if !languages.insert(&s.language) {return Err(format!("Multiple {} subtitles for {}",s.language,clip.label))}
-            subtitles.push((s.language.clone(),parse_srt(&read_srt(&s.path)?,clip.duration_ms)?));
+            if !languages.insert(&s.language) {return Err(format!("Multiple {} subtitles for {} (duplicate: {})",s.language,clip.label,s.path))}
+            let context=|e:String|format!("Subtitle {} for clip \"{}\": {e}",s.path,clip.label);
+            let cues=parse_srt(&read_srt(&s.path).map_err(&context)?,clip.duration_ms).map_err(context)?;
+            subtitles.push((s.language.clone(),cues));
         }
         let start=cursor;
         for _ in 0..clip.repeats {
@@ -465,7 +469,7 @@ mod tests {
         assert_eq!(preview_subtitle_cues(&path,1000,125,642).unwrap(),vec![(125,300,"<i>First line</i>\n日本語".into()),(600,642,"End overlap".into())]);
         assert!(preview_subtitle_cues(&path,1000,642,125).is_err());
         let bad=tmp.path().join("bad.txt");fs::write(&bad,text).unwrap();assert!(preview_subtitle_cues(&bad,1000,0,1000).is_err());
-        fs::write(&path,"1\n00:00:00,100 --> 00:00:01,100\nInvalid\n").unwrap();assert!(preview_subtitle_cues(&path,1000,0,1000).is_err());
+        fs::write(&path,"1\n00:00:00,100 --> 00:00:01,100\nInvalid\n").unwrap();let message=preview_subtitle_cues(&path,1000,0,1000).unwrap_err();assert!(message.contains("Cue 1")&&message.contains("00:00:01,100")&&message.contains("source duration 00:00:01,000"));
     }
     #[test]
     fn older_projects_use_cpu_and_preserve_encoder_profiles() {
@@ -623,6 +627,24 @@ mod tests {
         assert_eq!(import_files(vec![second], "ffprobe").unwrap().clips.len(),1);
         assert_eq!(clips.len(),1); clips[0].repeats=2;
         let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let subtitle_path=tmp.path().join("clip.eng.srt");let good=fs::read(&subtitle_path).unwrap();
+        fs::write(&subtitle_path,"1\n00:00:00,200 --> 00:00:09,000\nOut of range\n").unwrap();
+        let error=export(&p,tmp.path(),"ffmpeg","ffprobe").err().unwrap();assert!(error.contains("clip.eng.srt")&&error.contains("Cue 1")&&error.contains("00:00:09,000"));
+        fs::write(&subtitle_path,good).unwrap();
+        // An expanded angle group is two ordinary timeline passes through the same sources.
+        let mut grouped=p.clone();
+        let mut a=grouped.clips[0].clone();a.repeats=1;
+        let b=report.clips.iter().find(|c|c.path!=a.path).unwrap().clone();
+        let mut a_copy=a.clone();a_copy.group_repeat_copy=Some(true);
+        let mut b_copy=b.clone();b_copy.group_repeat_copy=Some(true);
+        grouped.clips=vec![a.clone(),b.clone(),a_copy,b_copy];
+        let grouped:Project=serde_json::from_slice(&serde_json::to_vec(&grouped).unwrap()).unwrap();grouped.validate().unwrap();
+        assert_eq!(grouped.clips[0].group_repeat_copy,None);assert_eq!(grouped.clips[2].group_repeat_copy,Some(true));
+        assert_eq!(grouped.clips[0].path,grouped.clips[2].path);
+        let group_job=export(&grouped,tmp.path(),"ffmpeg","ffprobe").unwrap();
+        assert_eq!(group_job.duration_ms,2*(a.duration_ms+b.duration_ms));
+        let group_plan=fs::read_to_string(Path::new(&group_job.directory).join("inputs.ffconcat")).unwrap();
+        assert_eq!(group_plan,format!("ffconcat version 1.0\n{}{}{}{}",escape_concat(&a.path).unwrap(),escape_concat(&b.path).unwrap(),escape_concat(&a.path).unwrap(),escape_concat(&b.path).unwrap()));
         let has_pair=|args:&[String],flag:&str,value:&str|args.windows(2).any(|w|w[0]==flag&&w[1]==value);
         let inherited=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
         assert_eq!(inherited.languages,vec!["eng".to_owned(),"zho".to_owned()]);

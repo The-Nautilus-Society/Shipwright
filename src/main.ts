@@ -8,12 +8,13 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import "./style.css";
 import releaseHistory from "./releaseHistory.json";
+import { findLoopGroups, repeatLoopGroups, resetLoops } from "./loopGroups";
 import { freshEncoder, encoderControls, encoderPresetLabel, type EncoderKind, type EncoderSettings, type EncoderCapability } from "./encoders";
 
 type MediaIdentity = {sha256?:string;sha256Size?:number;sha256Modified?:string};
 type Subtitle = {path:string;language:string} & MediaIdentity;
 type Stream = {codecType:string;codecName:string;width?:number;height?:number;rFrameRate?:string;pixFmt?:string};
-type Clip = {path:string;label:string;durationMs:number;trimStartMs?:number;trimEndMs?:number|null;repeats:number;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
+type Clip = {path:string;label:string;durationMs:number;trimStartMs?:number;trimEndMs?:number|null;repeats:number;groupRepeatCopy?:boolean;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
 type Crop = {width:number;height:number;x:number;y:number};
 type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>};
 type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings};
@@ -34,7 +35,7 @@ let observer:IntersectionObserver|null=null;
 const thumbnails=new Map<string,string>();
 const pendingThumbs=new Map<string,Promise<string>>();
 let gridView=localStorage.getItem("orderView")==="grid";
-let boardFilter="", batchSelection=new Set<string>(), selectionAnchor:string|null=null;
+let boardFilter="", batchSelection=new Set<Clip>(), selectionAnchor:Clip|null=null;
 const $=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const root=$<HTMLDivElement>("app");
 root.innerHTML=`
@@ -45,13 +46,13 @@ root.innerHTML=`
 <div class="row wrap"><span id="toolState" class="hint">Checking media tools…</span><button id="configureTools" hidden>Configure media tools</button></div>
 <details id="projectMedia" class="tools"><summary id="mediaSummary">Project media overview</summary><div id="mediaGroups"></div></details>
 <div id="importStatus" class="importStatus" role="status">Import a folder, select files, or drop videos here.</div>
-<div class="preview" id="preview"><video id="video" muted preload="metadata" aria-label="Clip preview"></video><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button><label class="previewSubtitleControl">Subtitles <select id="previewSubtitle" aria-label="Preview subtitle language" aria-describedby="previewSubtitleStatus"><option value="off">Off</option></select></label><button id="mutePreview" aria-pressed="true">Unmute</button><button id="fullscreenPreview" title="Toggle fullscreen preview">Fullscreen</button></div><span id="previewSubtitleStatus" class="subtitleStatus" role="status" hidden></span></div>
+<div class="preview" id="preview"><div class="previewStage"><video id="video" muted preload="metadata" aria-label="Clip preview"></video><div id="previewCaption" class="previewCaption" hidden></div></div><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button><label class="previewSubtitleControl">Subtitles <select id="previewSubtitle" aria-label="Preview subtitle language" aria-describedby="previewSubtitleStatus"><option value="off">Off</option></select></label><button id="mutePreview" aria-pressed="true">Unmute</button><button id="fullscreenPreview" title="Toggle fullscreen preview">Fullscreen</button></div><span id="previewSubtitleStatus" class="subtitleStatus" role="status" hidden></span></div>
 <div id="previewResize" class="splitter horizontal" role="separator" tabindex="0" aria-label="Resize video preview height" aria-orientation="horizontal" aria-controls="preview"></div>
-<div class="row timelineControls" role="group" aria-labelledby="timelineTitle"><h2 id="timelineTitle">Timeline</h2><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><span class="timeReadout" aria-label="Elapsed and total timeline duration"><span id="position">00:00:00</span> / <span id="totalTime">00:00:00</span></span><button id="clipDetails" disabled>Clip details</button></div>
+<div class="row timelineControls" role="group" aria-labelledby="timelineTitle"><h2 id="timelineTitle">Timeline</h2><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><button id="repeatGroups" title="Repeat consecutive A/B/C camera-angle sets in order">Repeat angle groups ×2</button><button id="resetLoops" title="Reset individual repeats and remove generated group copies">Reset loops</button><span class="timeReadout" aria-label="Elapsed and total timeline duration"><span id="position">00:00:00</span> / <span id="totalTime">00:00:00</span></span><button id="clipDetails" disabled>Clip details</button></div>
 <div class="timelineScale"><div class="mergedScrubber"><div id="chapterTrack" class="chapterTrack" aria-hidden="true"></div><input id="playhead" aria-label="Merged timeline position" aria-describedby="timelineLegend" type="range" min="0" max="1" value="0" step="1"></div><p id="timelineLegend" class="hint compactHint">Highlighted sections: chapters · thin dividers: loop repeats</p></div>
 <div id="timeline" class="timeline"></div><p class="hint compactHint">Drag to reorder · Right-click for repeat, rename and chapter options.</p>
 <section class="jobPanel"><div class="sectionHead"><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
-</section></section><div id="boardResize" class="splitter vertical" role="separator" tabindex="0" aria-label="Resize clip order width" aria-orientation="vertical" aria-controls="board"></div><aside class="board" id="board"><div class="sectionHead"><div><h2>Clip order</h2><small id="boardCount">0 clips</small></div><button id="orderView">Grid view</button></div><div class="boardFilter"><input id="clipFilter" type="search" placeholder="Filter filename… (Ctrl+F)" aria-label="Filter clips by filename"/><button id="selectVisible">Select visible</button><button id="clearSelection">Clear</button></div><div class="row bulkControls"><span id="selectionCount">0 selected</span><label>Repeats <input id="bulkRepeat" type="number" min="1" max="100" value="2" aria-label="Bulk repeat count"/></label><button id="applyRepeat" disabled>Apply</button></div><p class="hint compactHint">Drag or edit a number to reorder · Double-click names to rename · Ctrl/Shift-click to select.</p><div id="list" class="list"></div></aside></main>
+</section></section><div id="boardResize" class="splitter vertical" role="separator" tabindex="0" aria-label="Resize clip order width" aria-orientation="vertical" aria-controls="board"></div><aside class="board" id="board"><div class="sectionHead"><div><h2>Clip order</h2><small id="boardCount">0 clips</small></div><button id="orderView">Grid view</button></div><div class="boardFilter"><input id="clipFilter" type="search" placeholder="Filter filename… (Ctrl+F)" aria-label="Filter clips by filename"/><button id="selectVisible">Select visible</button><button id="clearSelection">Clear</button></div><div class="row wrap bulkControls"><span id="selectionCount">0 selected</span><label>Repeats <input id="bulkRepeat" type="number" min="1" max="100" value="2" aria-label="Bulk repeat count"/></label><button id="applyRepeat" disabled>Apply</button><button id="removeSelected" title="Remove selected timeline entries, never source files" disabled>Remove selected</button></div><p class="hint compactHint">Drag or edit a number to reorder · Double-click names to rename · Ctrl/Shift-click to select.</p><div id="list" class="list"></div></aside></main>
 <dialog id="clipDialog"><div class="sectionHead"><h2>Clip details</h2><button id="closeClip">Close</button></div><div id="clipPanel">No clip selected.</div></dialog>
 <dialog id="encodeDialog"><div class="sectionHead"><h2>Encode settings</h2><button id="closeEncode">Close</button></div><label class="field">HEVC encoder<select id="encoderKind"><option>Checking encoders…</option></select></label><p id="encoderStatus" class="hint" role="status">Testing available encoders with a short synthetic video…</p><button id="retryEncoders">Recheck encoders</button><label class="field"><span id="qualityLabel">Quality (CRF)</span><input id="crf" type="number" min="0" max="51" value="20"></label><label class="field">Encoder preset<select id="preset"></select></label><p class="hint">Lower quality numbers generally preserve more detail. CRF, CQ, CQP and ICQ are different quality scales.</p><p class="hint">HEVC Main10 · 60fps · source dimensions · AAC · MP4 · one final encode</p>
 <section class="tools"><h2>Export track metadata</h2><p class="hint">Use three-letter ISO-639 language codes. Blank preserves the source language. Hardcoded subtitles describe the video track without creating a separate subtitle track.</p><div id="trackSettings"></div><datalist id="trackLanguages"><option value="und">Undetermined</option><option value="eng">English</option><option value="jpn">Japanese</option><option value="zho">Chinese</option><option value="fra">French</option><option value="deu">German</option><option value="spa">Spanish</option><option value="nor">Norwegian</option><option value="kor">Korean</option><option value="rus">Russian</option></datalist></section>
@@ -70,14 +71,23 @@ const video=()=>$<HTMLVideoElement>("video");
 const trimStart=(c:Clip)=>c.trimStartMs??0;
 const trimEnd=(c:Clip)=>c.trimEndMs??c.durationMs;
 type SubtitleCue=[number,number,string];
-let previewLanguage="eng",subtitleTrack:TextTrack|null=null,subtitleKey="",subtitleGeneration=0;
+let previewLanguage="eng",previewCues:SubtitleCue[]=[],visibleCueKey="",subtitleKey="",subtitleGeneration=0;
 const languageNames=new Intl.DisplayNames(["en"],{type:"language"});
 function subtitleLabel(code:string){return /^[a-z]{3}$/.test(code)?`${languageNames.of(code)??code} (${code})`:code||"Unknown"}
 function subtitleStatus(message:string,error=false){const el=$("previewSubtitleStatus");el.textContent=message;el.hidden=!message;el.classList.toggle("error",error)}
+function renderPreviewCue(){
+ const v=video(),ms=v.currentTime*1000,active:number[]=[];
+ // ponytail: only scan the one currently displayed SRT, never the entire project.
+ if(v.readyState>0&&!v.seeking&&!scrubbing&&!v.error)for(let i=0;i<previewCues.length;i++){const [a,b]=previewCues[i];if(a<=ms&&ms<b)active.push(i)}
+ const key=active.join(","),el=$("previewCaption");if(key===visibleCueKey)return;visibleCueKey=key;el.replaceChildren();el.hidden=!active.length;
+ for(const i of active){const [a,b,text]=previewCues[i],span=document.createElement("span");
+  // WebVTT's native cue parser handles safe italic/bold/line-break markup.
+  if(typeof VTTCue!=="undefined"&&typeof VTTCue.prototype.getCueAsHTML==="function")span.append(new VTTCue(a/1000,b/1000,text).getCueAsHTML());else span.textContent=text;
+  el.append(span);
+ }
+}
 function clearPreviewSubtitles(){
- subtitleGeneration++;subtitleKey="";
- if(subtitleTrack){subtitleTrack.mode="hidden";while(subtitleTrack.cues?.length)subtitleTrack.removeCue(subtitleTrack.cues[0]);subtitleTrack.mode="disabled"}
- subtitleStatus("");
+ subtitleGeneration++;subtitleKey="";previewCues=[];renderPreviewCue();subtitleStatus("");
 }
 function syncPreviewSubtitles(){
  const c=project.clips[selected],select=$<HTMLSelectElement>("previewSubtitle");
@@ -95,10 +105,8 @@ function syncPreviewSubtitles(){
  subtitleStatus("Loading subtitles…");
  void invoke<SubtitleCue[]>("preview_subtitles",{path:matches[0].path,durationMs:c.durationMs,trimStartMs:trimStart(c),trimEndMs:trimEnd(c)}).then(cues=>{
   if(generation!==subtitleGeneration)return;
-  const track=subtitleTrack??=video().addTextTrack("subtitles","Preview subtitles");track.mode="hidden";
-  for(const [start,end,text] of cues)track.addCue(new VTTCue(start/1000,end/1000,text));
-  track.mode="showing";subtitleStatus("");
- }).catch(e=>{if(generation===subtitleGeneration){clearPreviewSubtitles();subtitleKey=key;subtitleStatus("Unable to preview subtitles: "+String(e),true)}});
+  previewCues=cues;renderPreviewCue();subtitleStatus("");
+ }).catch(e=>{if(generation===subtitleGeneration){clearPreviewSubtitles();subtitleKey=key;subtitleStatus("Unable to preview "+matches[0].path.split(/[\\/]/).at(-1)+": "+String(e),true)}});
 }
 const clipDuration=(c:Clip)=>trimEnd(c)-trimStart(c);
 const isTrimmed=(c:Clip)=>trimStart(c)>0||trimEnd(c)<c.durationMs;
@@ -192,12 +200,12 @@ function visibleClips(){const q=boardFilter.trim().toLowerCase();return project.
 function resetBoard(){boardFilter="";$<HTMLInputElement>("clipFilter").value="";batchSelection.clear();selectionAnchor=null}
 function selectBoard(i:number,e:MouseEvent){
  const c=project.clips[i];if(!c)return;
- const ctrl=e.ctrlKey||e.metaKey,vis=visibleClips().map(({c})=>c.path);
+ const ctrl=e.ctrlKey||e.metaKey,vis=visibleClips().map(({c})=>c);
  if(e.shiftKey&&selectionAnchor&&vis.includes(selectionAnchor)){
   if(!ctrl)batchSelection.clear();
-  const a=vis.indexOf(selectionAnchor),b=vis.indexOf(c.path);for(const p of vis.slice(Math.min(a,b),Math.max(a,b)+1))batchSelection.add(p);
- }else if(ctrl){if(batchSelection.has(c.path))batchSelection.delete(c.path);else batchSelection.add(c.path);selectionAnchor=c.path}
- else{batchSelection=new Set([c.path]);selectionAnchor=c.path;timelinePlaying=false;choose(i);return}
+  const a=vis.indexOf(selectionAnchor),b=vis.indexOf(c);for(const p of vis.slice(Math.min(a,b),Math.max(a,b)+1))batchSelection.add(p);
+ }else if(ctrl){if(batchSelection.has(c))batchSelection.delete(c);else batchSelection.add(c);selectionAnchor=c}
+ else{batchSelection=new Set([c]);selectionAnchor=c;timelinePlaying=false;choose(i);return}
  render();
 }
 function showClipMenu(e:MouseEvent,i:number){
@@ -274,10 +282,11 @@ function renderTrimSettings(c:Clip,pane:HTMLElement){
 function render(){
  timelineHasTrims=project.clips.some(isTrimmed);
  $("projectTitle").textContent=project.name+(dirty?" *":"");
- renderMediaGroups();const visible=visibleClips(),visiblePaths=new Set(visible.map(({c})=>c.path));
- batchSelection=new Set([...batchSelection].filter(p=>visiblePaths.has(p)));if(selectionAnchor&&!visiblePaths.has(selectionAnchor))selectionAnchor=null;
+ renderMediaGroups();const visible=visibleClips(),visibleEntries=new Set(visible.map(({c})=>c));
+ batchSelection=new Set([...batchSelection].filter(p=>visibleEntries.has(p)));if(selectionAnchor&&!visibleEntries.has(selectionAnchor))selectionAnchor=null;
  $("boardCount").textContent=boardFilter.trim()?`${visible.length}/${project.clips.length} clips`:`${project.clips.length} clips`;
  $("selectionCount").textContent=`${batchSelection.size} selected`;
+ $("removeSelected").toggleAttribute("disabled",!batchSelection.size);$("repeatGroups").toggleAttribute("disabled",!findLoopGroups(project.clips).length);$("resetLoops").toggleAttribute("disabled",!project.clips.some(c=>c.repeats>1||c.groupRepeatCopy));
  $<HTMLButtonElement>("applyRepeat").disabled=batchSelection.size===0;$<HTMLButtonElement>("clearSelection").disabled=batchSelection.size===0;$<HTMLButtonElement>("selectVisible").disabled=visible.length===0;
  const total=duration();$("summary").textContent=`${project.clips.length} clips · ${timelineTime(total)}`;
  $("totalTime").textContent=timelineTime(total);const head=$<HTMLInputElement>("playhead");head.max=String(Math.max(total,1));head.disabled=!total;position(Number(head.value));renderChapterTrack();syncMute();syncPreviewSubtitles();
@@ -288,18 +297,18 @@ function render(){
  project.clips.forEach((c,i)=>{
   const block=button("",()=>{if(wasMoved())return;timelinePlaying=false;choose(i)});const wasMoved=reorderPointer(block,i,".block");block.className="block"+(selected===i?" selected":"");block.style.width=`${Math.max(90,Math.min(280,clipDuration(c)*c.repeats/1000*3))}px`;block.title=timelineTime(clipDuration(c)*c.repeats);block.dataset.index=String(i);
   const img=document.createElement("img");img.alt="";img.className="thumb";img.dataset.index=String(i);img.loading="lazy";img.draggable=false;
-  const name=text("span",c.label),info=text("small",`${clipTime(c)} ×${c.repeats}${isTrimmed(c)?" · trimmed":""}${c.chapter?" · chapter":""}`);
+  const name=text("span",c.label),info=text("small",`${clipTime(c)} ×${c.repeats}${isTrimmed(c)?" · trimmed":""}${c.chapter?" · chapter":""}${c.groupRepeatCopy?" · group repeat":""}`);
   block.append(img,name,info);
   block.oncontextmenu=e=>showClipMenu(e,i);
   tl.append(block);observer?.observe(img);
-  if(!visiblePaths.has(c.path))return;
-  const row=document.createElement("div");row.className="clipRow"+(selected===i?" selected":"")+(batchSelection.has(c.path)?" batchSelected":"");row.dataset.index=String(i);
+  if(!visibleEntries.has(c))return;
+  const row=document.createElement("div");row.className="clipRow"+(selected===i?" selected":"")+(batchSelection.has(c)?" batchSelected":"");row.dataset.index=String(i);
   const rowMoved=reorderPointer(row,i,".clipRow",e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!(e.target as HTMLElement).closest("button,input,.clipName"));
   row.onclick=e=>{if((e.target as HTMLElement).closest("button,input")||rowMoved())return;if((e.target as HTMLElement).closest(".clipName")&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey)return;selectBoard(i,e)};
   row.oncontextmenu=e=>showClipMenu(e,i);
   const thumb=document.createElement("img");thumb.alt="";thumb.className="orderThumb";thumb.draggable=false;thumb.dataset.index=String(i);
   const nameCell=text("span",c.label);nameCell.className="clipName";nameCell.title=c.label+" · Double-click to rename";nameCell.ondblclick=e=>{e.stopPropagation();if(!e.ctrlKey&&!e.shiftKey&&!e.metaKey)renameClip(i)};
-  const label=document.createElement("div");label.className="clipText";label.append(nameCell,text("small",`${clipTime(c)} ×${c.repeats}${isTrimmed(c)?" · trimmed":""}${c.chapter?" · chapter":""} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`));
+  const label=document.createElement("div");label.className="clipText";label.append(nameCell,text("small",`${clipTime(c)} ×${c.repeats}${isTrimmed(c)?" · trimmed":""}${c.chapter?" · chapter":""}${c.groupRepeatCopy?" · group repeat":""} · ${c.subtitles.map(s=>s.language).join(", ")||"no subtitles"}`));
   const index=button(String(i+1),()=>editPosition(index,i));index.className="clipIndex";index.title="Move clip to position "+(i+1)+" · click to edit";
   row.append(index,thumb,label);
   if(!gridView){const controls=document.createElement("div");controls.className="row orderControls";const top=button("⇈",()=>move(i,0));top.title="Move to top";top.disabled=i===0;controls.append(top,button("↑",()=>move(i,i-1)),button("↓",()=>move(i,i+1)));row.append(controls)}
@@ -334,7 +343,7 @@ async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  if(!path){const safe=project.name.replace(/[<>:"/\\|?*]/g,"_")||"project";const sep=projectsDir.includes("\\")?"\\":"/";const p=await save({defaultPath:(projectsDir?projectsDir+sep:"")+safe+".shipwright.json",filters:[{name:"Shipwright project",extensions:["json"]}]});if(!p)return false;path=p.endsWith(".shipwright.json")?p:p+".shipwright.json"}
  if(saving)return false;
  saving=true;const modal=$<HTMLDialogElement>("saveProgress");$<HTMLButtonElement>("cancelSave").disabled=false;$<HTMLProgressElement>("saveFileProgress").value=0;$("saveProgressText").textContent="Preparing…";modal.showModal();
- try {project=await invoke<Project>("save_project",{path,project});projectPath=path;dirty=false;remember(path);void refreshSavedProjects().catch(()=>{});render();status("Project saved with SHA-256 media references: "+path);return true;}
+ try {const previous=project.clips;project=await invoke<Project>("save_project",{path,project});batchSelection=new Set(project.clips.filter((_,i)=>batchSelection.has(previous[i])));selectionAnchor=selectionAnchor?project.clips[previous.indexOf(selectionAnchor)]??null:null;projectPath=path;dirty=false;remember(path);void refreshSavedProjects().catch(()=>{});render();status("Project saved with SHA-256 media references: "+path);return true;}
  finally{saving=false;modal.close();}
 
 }
@@ -475,16 +484,38 @@ $("saveAs").onclick=()=>void run(async()=>{await saveProject(true)});
 $("open").onclick=()=>void run(async()=>{const p=await open({defaultPath:projectsDir||undefined,filters:[{name:"Shipwright project",extensions:["json"]}]});if(typeof p==="string")await load(p)});
 $<HTMLSelectElement>("recent").onchange=e=>{const path=(e.target as HTMLSelectElement).value;if(path)void run(()=>load(path))};
 $<HTMLInputElement>("clipFilter").oninput=e=>{boardFilter=(e.target as HTMLInputElement).value;render();$("list").scrollTop=0};
-$("selectVisible").onclick=()=>{batchSelection=new Set(visibleClips().map(({c})=>c.path));selectionAnchor=visibleClips()[0]?.c.path??null;render()};
+$("selectVisible").onclick=()=>{batchSelection=new Set(visibleClips().map(({c})=>c));selectionAnchor=visibleClips()[0]?.c??null;render()};
 $("clearSelection").onclick=()=>{batchSelection.clear();selectionAnchor=null;render()};
 $("applyRepeat").onclick=()=>{const n=Number($<HTMLInputElement>("bulkRepeat").value);if(!Number.isInteger(n)||n<1||n>100){importMessage("Repeat count must be a whole number from 1 to 100.",true);return}
- const targets=visibleClips().filter(({c})=>batchSelection.has(c.path));if(!targets.length)return;
+ const targets=visibleClips().filter(({c})=>batchSelection.has(c));if(!targets.length)return;
  for(const {c} of targets)c.repeats=n;
  if(selected>=0)repetition=Math.min(repetition,project.clips[selected].repeats-1);
  change();importMessage(`Set ${targets.length} selected clips to ${n} repeats.`);
 };
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="f"&&!document.querySelector("dialog[open]")){e.preventDefault();const field=$<HTMLInputElement>("clipFilter");field.focus();field.select()}});
 $("orderView").onclick=()=>{gridView=!gridView;localStorage.setItem("orderView",gridView?"grid":"list");render()};
+function replaceTimeline(clips:Clip[]){
+ const current=project.clips[selected],prior=selected;project.clips=clips;batchSelection.clear();selectionAnchor=null;
+ resetPreview();change();if(!current||!clips.length)return;
+ let next=clips.indexOf(current);if(next<0)next=clips.findIndex(c=>c.path===current.path&&!c.groupRepeatCopy);
+ choose(next>=0?next:Math.min(prior,clips.length-1));
+}
+$("repeatGroups").onclick=()=>void run(async()=>{
+ const groups=findLoopGroups(project.clips);if(!groups.length)return;
+ const revision=projectRevision, count=groups.reduce((n,g)=>n+g.end-g.start,0);
+ if(!await ask(`Repeat ${groups.length} detected camera-angle group(s) (${count} entries) as two ordered passes? This replaces individual repeat counts in the matched groups and adds editable timeline entries, e.g. A, B, C, A, B, C. Source files stay untouched.`)||revision!==projectRevision)return;
+ replaceTimeline(repeatLoopGroups(project.clips,groups));status(`Repeated ${groups.length} camera-angle group(s) in order.`);
+});
+$("resetLoops").onclick=()=>void run(async()=>{
+ const revision=projectRevision;
+ if(!await ask("Reset every individual repeat to one and remove generated camera-angle copies? If a source's original entry was removed, one remaining copy is retained. Source files stay untouched.")||revision!==projectRevision)return;
+ replaceTimeline(resetLoops(project.clips));status("Reset timeline loops.");
+});
+$("removeSelected").onclick=()=>void run(async()=>{
+ const targets=new Set(batchSelection),revision=projectRevision;if(!targets.size)return;
+ if(!await ask(`Remove ${targets.size} selected entries from the timeline? Source media will not be deleted.`)||revision!==projectRevision)return;
+ replaceTimeline(project.clips.filter(c=>!targets.has(c)));status(`Removed ${targets.size} timeline entries.`);
+});
 $("repeatLoops").onclick=()=>void run(async()=>{const loops=project.clips.filter(c=>/loop/i.test(c.label));if(!loops.length){status("No named loop clips found.");return}if(await ask(`Set ${loops.length} clips with 'loop' in their filename to two repetitions?`)){for(const c of loops)c.repeats=2;if(selected>=0)repetition=Math.min(repetition,project.clips[selected].repeats-1);change()}});
 $("export").onclick=()=>void run(async()=>{
  if(activeJob||updating||preparing)throw Error("An encode, update or preparation is running");
@@ -561,7 +592,7 @@ $<HTMLSelectElement>("previewSubtitle").onchange=e=>{previewLanguage=(e.target a
 $("fullscreenPreview").onclick=()=>void run(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await $("workspace").requestFullscreen()});
 document.addEventListener("fullscreenchange",()=>{$("fullscreenPreview").textContent=document.fullscreenElement?"Exit fullscreen":"Fullscreen"});
 video().onclick=toggleTimeline;
-$<HTMLInputElement>("playhead").oninput=e=>{if(!scrubbing){scrubbing=true;delete video().dataset.autoPlay;video().pause()}position(Number((e.target as HTMLInputElement).value))};
+$<HTMLInputElement>("playhead").oninput=e=>{if(!scrubbing){scrubbing=true;delete video().dataset.autoPlay;video().pause();renderPreviewCue()}position(Number((e.target as HTMLInputElement).value))};
 $<HTMLInputElement>("playhead").onchange=e=>{scrubbing=false;seekTo(Number((e.target as HTMLInputElement).value),timelinePlaying)};
 $<HTMLInputElement>("playhead").onpointercancel=()=>{scrubbing=false;seekTo(Number($<HTMLInputElement>("playhead").value),timelinePlaying)};
 $<HTMLInputElement>("playhead").onkeydown=e=>{const step=({"ArrowRight":1000,"ArrowUp":1000,"ArrowLeft":-1000,"ArrowDown":-1000,"PageUp":10000,"PageDown":-10000} as Record<string,number>)[e.key];if(step!==undefined){e.preventDefault();seekTo(Number($<HTMLInputElement>("playhead").value)+step,timelinePlaying)}};
@@ -573,7 +604,7 @@ function advancePreview(){
  else{timelinePlaying=false;video().pause();video().currentTime=Math.min(trimEnd(c)/1000,video().duration);position(duration());render()}
 }
 function updatePreviewPosition(){
- const v=video();if(scrubbing||selected<0||!v.readyState||v.seeking)return;
+ const v=video();renderPreviewCue();if(scrubbing||selected<0||!v.readyState||v.seeking)return;
  const c=project.clips[selected];if(!c)return;
  if(timelinePlaying&&v.currentTime*1000>=trimEnd(c)){advancePreview();return}
  position(previewPosition(c,v.currentTime));
@@ -582,10 +613,11 @@ let previewFrame:number|null=null;
 function stopPreviewFrames(){if(previewFrame!==null){cancelAnimationFrame(previewFrame);previewFrame=null}}
 function previewTick(){previewFrame=null;updatePreviewPosition();if(timelinePlaying&&!video().paused)previewFrame=requestAnimationFrame(previewTick)}
 video().onplay=()=>{stopPreviewFrames();previewFrame=requestAnimationFrame(previewTick)};
-video().onpause=()=>{if(video().paused)stopPreviewFrames()};
+video().onpause=()=>{if(video().paused){stopPreviewFrames();renderPreviewCue()}};
 video().ontimeupdate=video().onseeked=updatePreviewPosition;
+video().onseeking=video().onloadeddata=renderPreviewCue;
 video().onended=()=>{if(video().ended)advancePreview()};
-video().onerror=()=>{if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
+video().onerror=()=>{renderPreviewCue();if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
 $("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=Math.max(trimStart(c)/1000,Math.min(trimEnd(c)/1000,pendingSeek));video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});
 void getCurrentWindow().onCloseRequested(async e=>{
  if(saving||importing||downloadingTools||preparing||updating||activeJob||closing){

@@ -5,24 +5,28 @@ const {execFileSync}=require('node:child_process');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'shipwright-subtitle-preview-'));
 const dist=path.resolve(__dirname,'../dist');
 const mime={'.html':'text/html','.js':'text/javascript','.css':'text/css','.webm':'video/webm'};
-let browser,server;
+let browser,server,page;
 (async()=>{
  for(const [n,color] of [[1,'blue'],[2,'darkgreen']])execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',`color=c=${color}:s=640x360:r=30:d=3`,'-c:v','libvpx-vp9','-an',path.join(root,'clip'+n+'.webm')]);
  server=http.createServer((req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1').pathname;
   const file=/^\/clip[12]\.webm$/.test(url)?path.join(root,path.basename(url)):path.resolve(dist,'.'+(url==='/'?'/index.html':url));
   if(!(file.startsWith(dist+path.sep)||file.startsWith(root+path.sep))||!fs.existsSync(file)||!fs.statSync(file).isFile()){res.writeHead(404).end();return}
-  res.writeHead(200,{'Content-Type':mime[path.extname(file)]??'application/octet-stream','Content-Length':fs.statSync(file).size});fs.createReadStream(file).pipe(res);
+  const size=fs.statSync(file).size,type=mime[path.extname(file)]??'application/octet-stream';
+  const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range??'');
+  if(range){const start=Number(range[1]),end=Math.min(size-1,range[2]?Number(range[2]):size-1);if(start>end){res.writeHead(416,{'Content-Range':'bytes */'+size}).end();return}res.writeHead(206,{'Content-Type':type,'Content-Length':end-start+1,'Content-Range':`bytes ${start}-${end}/${size}`,'Accept-Ranges':'bytes'});fs.createReadStream(file,{start,end}).pipe(res);return}
+  res.writeHead(200,{'Content-Type':type,'Content-Length':size,'Accept-Ranges':'bytes'});fs.createReadStream(file).pipe(res);
  });
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  browser=await chromium.launch({executablePath:process.env.CHROME_PATH||undefined,headless:true,args:['--no-sandbox']});
- const page=await browser.newPage({viewport:{width:1360,height:920}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ page=await browser.newPage({viewport:{width:1360,height:920}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{
-  const mk=(n,langs)=>({path:'/clip'+n+'.webm',label:'Synthetic '+n,durationMs:3000,trimStartMs:500,trimEndMs:2500,repeats:2,chapter:true,streams:[{codecType:'video',codecName:'vp9',width:640,height:360,rFrameRate:'30/1',pixFmt:'yuv420p'}],subtitles:langs.map(l=>({path:'/clip'+n+'.'+l+'.srt',language:l})),warnings:[]});
+  const mk=(n,langs)=>({path:'/scene_loop'+(n===1?'A':'B')+'.webm',label:'Synthetic '+n,durationMs:3000,trimStartMs:500,trimEndMs:2500,repeats:2,chapter:true,streams:[{codecType:'video',codecName:'vp9',width:640,height:360,rFrameRate:'30/1',pixFmt:'yuv420p'}],subtitles:langs.map(l=>({path:'/clip'+n+'.'+l+'.srt',language:l})),warnings:[]});
   const clips=[mk(1,['zho','eng']),mk(2,['zho'])];let seq=0;
-  window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},transformCallback:()=>++seq,unregisterCallback:()=>{},convertFileSrc:p=>p,
+  window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},transformCallback:()=>++seq,unregisterCallback:()=>{},convertFileSrc:p=>p.replace('/scene_loopA.webm','/clip1.webm').replace('/scene_loopB.webm','/clip2.webm'),
   invoke:async(cmd,args)=>{
     if(cmd.includes('plugin:dialog|open'))return ['/clip1.webm','/clip2.webm'];
+    if(cmd.includes('plugin:dialog|message'))return 'Yes';
     if(cmd==='check_tools')return {ffmpeg:'ffmpeg',ffprobe:'ffprobe',ffmpegOk:true,ffprobeOk:true,canDownload:false};
     if(cmd==='import_clips')return {clips,sourceDirectory:'/synthetic',unmatchedSubtitles:[],errors:[]};
     if(cmd==='preview_subtitles'){await new Promise(r=>setTimeout(r,args.path.includes('eng')?75:10));if(args.durationMs!==3000||args.trimStartMs!==500||args.trimEndMs!==2500)throw Error('wrong source trim range');return [[500,1500,args.path.includes('.eng.')?'English synthetic cue':'Chinese synthetic cue'],[2000,2500,'End caption']]}
@@ -35,23 +39,35 @@ let browser,server;
   }};
   window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
  });
- await page.goto('http://127.0.0.1:'+server.address().port);await page.locator('#importFiles').click();await page.waitForFunction(()=>document.querySelector('#previewSubtitle').value==='eng'&&document.querySelector('#video').textTracks.length===1&&document.querySelector('#video').textTracks[0].mode==='showing');
- const video=page.locator('#video');const seek=async t=>{await video.evaluate((v,t)=>{v.currentTime=t},t);await page.waitForFunction(t=>{const v=document.querySelector('#video');return !v.seeking&&Math.abs(v.currentTime-t)<.06},t)};
- const cue=()=>video.evaluate(v=>Array.from(v.textTracks[0]?.activeCues??[]).map(c=>c.text));
- await seek(.7);await page.waitForFunction(()=>Array.from(document.querySelector('#video').textTracks[0].activeCues??[]).some(c=>c.text==='English synthetic cue'));
- assert.deepEqual(await cue(),['English synthetic cue']);
+ await page.goto('http://127.0.0.1:'+server.address().port);await page.locator('#importFiles').click();await page.waitForFunction(()=>document.querySelector('#previewSubtitle').value==='eng'&&document.querySelector('#video').readyState>=1);
+ const video=page.locator('#video'),caption=page.locator('#previewCaption');const seek=async t=>{await video.evaluate((v,t)=>{v.currentTime=t},t);await page.waitForFunction(t=>{const v=document.querySelector('#video');return v.readyState>=2&&!v.seeking&&Math.abs(v.currentTime-t)<.06},t)};
+ const waitCaption=async text=>{await page.waitForFunction(t=>!document.querySelector('#previewCaption').hidden&&document.querySelector('#previewCaption').textContent===t,text);assert.equal(await caption.textContent(),text)};
+ await seek(.7);await waitCaption('English synthetic cue');
  if(process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT)await page.screenshot({path:process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT});
- await page.selectOption('#previewSubtitle','zho');await page.waitForFunction(()=>Array.from(document.querySelector('#video').textTracks[0].activeCues??[]).some(c=>c.text==='Chinese synthetic cue'));assert.deepEqual(await cue(),['Chinese synthetic cue']);
- await page.selectOption('#previewSubtitle','off');assert.equal(await video.evaluate(v=>v.textTracks[0].mode),'disabled');
- await page.selectOption('#previewSubtitle','eng');await page.waitForFunction(()=>document.querySelector('#video').textTracks[0].mode==='showing');
- await page.locator('.clipRow[data-index="1"] .clipText').click();await page.waitForFunction(()=>document.querySelector('#previewSubtitleStatus').textContent.includes('No English'));
- assert.equal(await video.evaluate(v=>v.textTracks[0].mode),'disabled');
- await page.selectOption('#previewSubtitle','zho');await page.waitForFunction(()=>document.querySelector('#video').readyState>0);await seek(.7);await page.waitForFunction(()=>Array.from(document.querySelector('#video').textTracks[0].activeCues??[]).some(c=>c.text==='Chinese synthetic cue'));
+ await page.selectOption('#previewSubtitle','zho');await waitCaption('Chinese synthetic cue');
+ await page.selectOption('#previewSubtitle','off');assert.equal(await caption.isVisible(),false);
+ await page.selectOption('#previewSubtitle','eng');await waitCaption('English synthetic cue');
+ await page.locator('.clipRow[data-index="1"] .orderThumb').click();await page.waitForFunction(()=>document.querySelector('#previewSubtitleStatus').textContent.includes('No English'));
+ assert.equal(await caption.isVisible(),false);
+ await page.selectOption('#previewSubtitle','zho');await page.waitForFunction(()=>document.querySelector('#video').readyState>=2);await seek(.7);await waitCaption('Chinese synthetic cue');
  // Seek into repeat 2 of the first clip. Its source clock must again show the correct cue.
  await page.locator('#playhead').evaluate(el=>{el.value='2300';el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'))});
- await page.waitForFunction(()=>document.querySelector('#video').src.endsWith('clip1.webm')&&Math.abs(document.querySelector('#video').currentTime-.8)<.08&&!document.querySelector('#video').seeking);
- await page.waitForFunction(()=>Array.from(document.querySelector('#video').textTracks[0].activeCues??[]).some(c=>c.text==='Chinese synthetic cue'));
- await seek(1.7);await page.waitForFunction(()=>document.querySelector('#video').textTracks[0].activeCues.length===0);
- assert.deepEqual(errors,[]);console.log('PASS: built UI native subtitle cues, English default, language switch, Off, missing clip, trimmed repeat seek, inactive cues cleared.');
-})().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{if(browser)await browser.close();if(server)await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true})});
+ await page.waitForFunction(()=>document.querySelector('#video').src.endsWith('clip1.webm')&&document.querySelector('#video').readyState>=2&&Math.abs(document.querySelector('#video').currentTime-.8)<.08&&!document.querySelector('#video').seeking);
+ await waitCaption('Chinese synthetic cue');
+ await seek(1.7);await page.waitForFunction(()=>document.querySelector('#previewCaption').hidden);
+ const names=()=>page.locator('.clipRow .clipName').allTextContents();
+ await page.locator('#repeatGroups').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===4);
+ assert.deepEqual(await names(),['Synthetic 1','Synthetic 2','Synthetic 1','Synthetic 2']);
+ assert.equal(await page.locator('#repeatGroups').isDisabled(),true);
+ await page.locator('.clipRow[data-index="2"] .orderThumb').click({modifiers:['Control']});
+ assert.equal(await page.locator('#selectionCount').textContent(),'1 selected');
+ await page.locator('#removeSelected').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===3);
+ assert.deepEqual(await names(),['Synthetic 1','Synthetic 2','Synthetic 2']);
+ await page.locator('#resetLoops').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===2);
+ assert.deepEqual(await names(),['Synthetic 1','Synthetic 2']);assert.equal(await page.locator('#resetLoops').isDisabled(),true);
+ await page.locator('#selectVisible').click();assert.equal(await page.locator('#selectionCount').textContent(),'2 selected');
+ await page.locator('#removeSelected').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===0);
+ assert.deepEqual(errors,[]);console.log('PASS: built UI subtitle rendering, English default, language switch, Off, missing clip, trimmed repeat seek, inactive cues cleared.');
+ console.log('PASS: explicit angle groups A,B,A,B; unique selection, bulk remove, reset loops, remove all without source deletion.');
+})().catch(async e=>{console.error(e);if(page){console.error('Synthetic preview state',await page.evaluate(()=>{const v=document.querySelector('#video');return {src:v?.src,time:v?.currentTime,ready:v?.readyState,error:v?.error?.message,seeking:v?.seeking,language:document.querySelector('#previewSubtitle')?.value,caption:document.querySelector('#previewCaption')?.textContent,captionHidden:document.querySelector('#previewCaption')?.hidden,subtitleStatus:document.querySelector('#previewSubtitleStatus')?.textContent,importStatus:document.querySelector('#importStatus')?.textContent,rows:document.querySelectorAll('.clipRow').length}}).catch(()=>null));if(process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT)await page.screenshot({path:process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT}).catch(()=>{})}process.exitCode=1}).finally(async()=>{if(browser)await browser.close();if(server)await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true})});
 
