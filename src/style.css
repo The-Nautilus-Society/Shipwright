@@ -105,6 +105,10 @@ main{grid-template-columns:minmax(0,1fr) 9px clamp(315px,var(--board-width,47%),
 .splitter.horizontal{height:8px;cursor:row-resize;margin:-5px 0}
 .preview{height:clamp(160px,var(--preview-height,302px),max(160px,calc(100vh - 200px)))}
 .previewFooter button{flex:none}
+.previewSubtitleControl{display:flex;align-items:center;gap:4px;flex:none;white-space:nowrap}
+.previewSubtitleControl select{max-width:145px;padding:3px 4px}
+.subtitleStatus{font-size:11px;padding:3px 8px;color:#adb6c9;background:#171d29}
+.preview video::cue{color:white;background:rgba(0,0,0,.75)}
 .workspace:fullscreen{background:#101319;padding:12px;overflow:auto}
 .workspace:fullscreen .preview{height:calc(100vh - 250px);max-height:none}
 .timeReadout{margin-left:auto;font-variant-numeric:tabular-nums;font-size:13px;white-space:nowrap;color:#d6cdfa}

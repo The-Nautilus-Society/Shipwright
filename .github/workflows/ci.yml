@@ -22,6 +22,16 @@ jobs:
       - run: npm ci
       - run: npm run tauri -- icon icon.svg
       - run: npm run build
+      - name: Preview subtitle browser regression
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/shipwright-preview-driver" playwright@1.62.1
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" NODE_PATH="$RUNNER_TEMP/shipwright-preview-driver/node_modules" SHIPWRIGHT_PREVIEW_SCREENSHOT="$RUNNER_TEMP/shipwright-preview.png" node scripts/preview-subtitles.test.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shipwright-preview-subtitle-proof
+          path: ${{ runner.temp }}/shipwright-preview.png
+          if-no-files-found: ignore
       - run: node --test scripts/release.test.mjs
       - name: Check media tools used by native encode tests
         run: ffmpeg -version && ffprobe -version

@@ -22,7 +22,7 @@ async fn import_clips(app: AppHandle, state:State<'_,MediaState>, paths: Vec<Str
         if paths.len()==1 && paths[0].is_dir(){project::import_dir(&paths[0],&ffprobe)}
         else{project::import_files(paths,&ffprobe)}
     }).await.map_err(|e| e.to_string())??;
-    for clip in &report.clips { approve(&app, Path::new(&clip.path))?; }
+    for clip in &report.clips { approve(&app, Path::new(&clip.path))?; for sub in &clip.subtitles {approve(&app,Path::new(&sub.path))?;} }
     Ok(report)
 }
 #[derive(serde::Serialize)]
@@ -85,8 +85,13 @@ fn cancel_project_save(state:State<'_,identity::SaveState>){state.cancel()}
 fn load_project(app: AppHandle, path: String) -> Result<Project, String> {
     let p: Project = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     p.validate()?;
-    for clip in &p.clips { if Path::new(&clip.path).is_file() { approve(&app, Path::new(&clip.path))?; } }
+    for clip in &p.clips { if Path::new(&clip.path).is_file() { approve(&app, Path::new(&clip.path))?; } for sub in &clip.subtitles {if Path::new(&sub.path).is_file(){approve(&app,Path::new(&sub.path))?;}} }
     Ok(p)
+}
+#[tauri::command]
+async fn preview_subtitles(app:AppHandle,path:String,duration_ms:u64,trim_start_ms:u64,trim_end_ms:u64)->Result<Vec<(u64,u64,String)>,String>{
+    if !app.asset_protocol_scope().is_allowed(Path::new(&path)){return Err("Subtitle is not in an approved project or file selection.".into())}
+    tauri::async_runtime::spawn_blocking(move||project::preview_subtitle_cues(Path::new(&path),duration_ms,trim_start_ms,trim_end_ms)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn detect_encoders(state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,ffmpeg:String,ffprobe:String,force:bool)->Result<Vec<encoders::EncoderCapability>,String>{
@@ -185,6 +190,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, detect_encoders, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, detect_encoders, download_media_tools, save_project, cancel_project_save, load_project, preview_subtitles, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }

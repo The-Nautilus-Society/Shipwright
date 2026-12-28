@@ -45,7 +45,7 @@ root.innerHTML=`
 <div class="row wrap"><span id="toolState" class="hint">Checking media tools…</span><button id="configureTools" hidden>Configure media tools</button></div>
 <details id="projectMedia" class="tools"><summary id="mediaSummary">Project media overview</summary><div id="mediaGroups"></div></details>
 <div id="importStatus" class="importStatus" role="status">Import a folder, select files, or drop videos here.</div>
-<div class="preview" id="preview"><video id="video" muted preload="metadata" aria-label="Clip preview"></video><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button><button id="mutePreview" aria-pressed="true">Unmute</button><button id="fullscreenPreview" title="Toggle fullscreen preview">Fullscreen</button></div></div>
+<div class="preview" id="preview"><video id="video" muted preload="metadata" aria-label="Clip preview"></video><div class="previewFooter"><span id="previewHint">Select a clip to preview the original file.</span><button id="proxy" hidden>Make local preview</button><label class="previewSubtitleControl">Subtitles <select id="previewSubtitle" aria-label="Preview subtitle language" aria-describedby="previewSubtitleStatus"><option value="off">Off</option></select></label><button id="mutePreview" aria-pressed="true">Unmute</button><button id="fullscreenPreview" title="Toggle fullscreen preview">Fullscreen</button></div><span id="previewSubtitleStatus" class="subtitleStatus" role="status" hidden></span></div>
 <div id="previewResize" class="splitter horizontal" role="separator" tabindex="0" aria-label="Resize video preview height" aria-orientation="horizontal" aria-controls="preview"></div>
 <div class="row timelineControls" role="group" aria-labelledby="timelineTitle"><h2 id="timelineTitle">Timeline</h2><button id="playTimeline">▶ Play timeline</button><button id="repeatLoops">Set named loops ×2</button><span class="timeReadout" aria-label="Elapsed and total timeline duration"><span id="position">00:00:00</span> / <span id="totalTime">00:00:00</span></span><button id="clipDetails" disabled>Clip details</button></div>
 <div class="timelineScale"><div class="mergedScrubber"><div id="chapterTrack" class="chapterTrack" aria-hidden="true"></div><input id="playhead" aria-label="Merged timeline position" aria-describedby="timelineLegend" type="range" min="0" max="1" value="0" step="1"></div><p id="timelineLegend" class="hint compactHint">Highlighted sections: chapters · thin dividers: loop repeats</p></div>
@@ -69,6 +69,37 @@ const ffprobe=()=>$<HTMLInputElement>("ffprobe").value;
 const video=()=>$<HTMLVideoElement>("video");
 const trimStart=(c:Clip)=>c.trimStartMs??0;
 const trimEnd=(c:Clip)=>c.trimEndMs??c.durationMs;
+type SubtitleCue=[number,number,string];
+let previewLanguage="eng",subtitleTrack:TextTrack|null=null,subtitleKey="",subtitleGeneration=0;
+const languageNames=new Intl.DisplayNames(["en"],{type:"language"});
+function subtitleLabel(code:string){return /^[a-z]{3}$/.test(code)?`${languageNames.of(code)??code} (${code})`:code||"Unknown"}
+function subtitleStatus(message:string,error=false){const el=$("previewSubtitleStatus");el.textContent=message;el.hidden=!message;el.classList.toggle("error",error)}
+function clearPreviewSubtitles(){
+ subtitleGeneration++;subtitleKey="";
+ if(subtitleTrack){subtitleTrack.mode="hidden";while(subtitleTrack.cues?.length)subtitleTrack.removeCue(subtitleTrack.cues[0]);subtitleTrack.mode="disabled"}
+ subtitleStatus("");
+}
+function syncPreviewSubtitles(){
+ const c=project.clips[selected],select=$<HTMLSelectElement>("previewSubtitle");
+ const languages=[...new Set(project.clips.flatMap(c=>c.subtitles.map(s=>s.language)).filter(code=>/^[a-z]{3}$/.test(code)))].sort((a,b)=>a==="eng"?-1:b==="eng"?1:a.localeCompare(b));
+ const optionsKey=languages.join(",");
+ if(select.dataset.languages!==optionsKey){select.dataset.languages=optionsKey;select.replaceChildren(new Option("Off","off"),...languages.map(code=>new Option(subtitleLabel(code),code)))}
+ select.value=languages.includes(previewLanguage)?previewLanguage:"off";select.disabled=!c||!languages.length;
+ const matches=c&&select.value!=="off"?c.subtitles.filter(s=>s.language===select.value):[];
+ const key=JSON.stringify([c?.path,select.value,matches.map(s=>s.path),c?.durationMs,c&&trimStart(c),c&&trimEnd(c)]);
+ if(key===subtitleKey)return;
+ clearPreviewSubtitles();subtitleKey=key;
+ if(!c||select.value==="off")return;
+ if(matches.length!==1){subtitleStatus(matches.length?"Multiple matching subtitles; choose one in Clip details.":`No ${subtitleLabel(select.value)} subtitles for this clip.`,matches.length>1);return}
+ const generation=subtitleGeneration;
+ subtitleStatus("Loading subtitles…");
+ void invoke<SubtitleCue[]>("preview_subtitles",{path:matches[0].path,durationMs:c.durationMs,trimStartMs:trimStart(c),trimEndMs:trimEnd(c)}).then(cues=>{
+  if(generation!==subtitleGeneration)return;
+  const track=subtitleTrack??=video().addTextTrack("subtitles","Preview subtitles");track.mode="hidden";
+  for(const [start,end,text] of cues)track.addCue(new VTTCue(start/1000,end/1000,text));
+  track.mode="showing";subtitleStatus("");
+ }).catch(e=>{if(generation===subtitleGeneration){clearPreviewSubtitles();subtitleKey=key;subtitleStatus("Unable to preview subtitles: "+String(e),true)}});
+}
 const clipDuration=(c:Clip)=>trimEnd(c)-trimStart(c);
 const isTrimmed=(c:Clip)=>trimStart(c)>0||trimEnd(c)<c.durationMs;
 const precise=(ms:number)=>{const rounded=Math.max(0,Math.round(ms));return fmt(rounded)+"."+String(rounded%1000).padStart(3,"0")};
@@ -83,7 +114,7 @@ function status(s:unknown){$("status").textContent=String(s)}
 let projectRevision=0;
 function invalidatePrepared(){if(exported){exported=false;$<HTMLButtonElement>("encode").disabled=true;status("Project or media tools changed. Prepare a new encode.")}}
 function change(){projectRevision++;dirty=true;invalidatePrepared();if(selected>=0&&project.clips[selected]){const c=project.clips[selected];repetition=Math.min(repetition,c.repeats-1);position(previewPosition(c,video().readyState?video().currentTime:pendingSeek))}render()}
-function resetPreview(){timelinePlaying=false;scrubbing=false;selected=-1;repetition=0;pendingSeek=0;delete video().dataset.autoPlay;video().pause();video().removeAttribute("src");video().load();$("proxy").hidden=true;$("previewHint").textContent="Select a clip to preview the original file.";position(0);}
+function resetPreview(){timelinePlaying=false;scrubbing=false;selected=-1;repetition=0;pendingSeek=0;clearPreviewSubtitles();delete video().dataset.autoPlay;video().pause();video().removeAttribute("src");video().load();$("proxy").hidden=true;$("previewHint").textContent="Select a clip to preview the original file.";position(0);}
 function position(ms:number){const total=duration(),at=Math.max(0,Math.min(total,Math.round(ms))),head=$<HTMLInputElement>("playhead");head.value=String(at);head.setAttribute("aria-valuetext",timelineTime(at)+" of "+timelineTime(total));$("position").textContent=timelineTime(at)}
 function renderChapterTrack(){
  const track=$("chapterTrack"),total=duration();track.replaceChildren();
@@ -249,7 +280,7 @@ function render(){
  $("selectionCount").textContent=`${batchSelection.size} selected`;
  $<HTMLButtonElement>("applyRepeat").disabled=batchSelection.size===0;$<HTMLButtonElement>("clearSelection").disabled=batchSelection.size===0;$<HTMLButtonElement>("selectVisible").disabled=visible.length===0;
  const total=duration();$("summary").textContent=`${project.clips.length} clips · ${timelineTime(total)}`;
- $("totalTime").textContent=timelineTime(total);const head=$<HTMLInputElement>("playhead");head.max=String(Math.max(total,1));head.disabled=!total;position(Number(head.value));renderChapterTrack();syncMute();
+ $("totalTime").textContent=timelineTime(total);const head=$<HTMLInputElement>("playhead");head.max=String(Math.max(total,1));head.disabled=!total;position(Number(head.value));renderChapterTrack();syncMute();syncPreviewSubtitles();
  $("playTimeline").textContent=timelinePlaying?"⏸ Pause timeline":"▶ Play timeline";
  const tl=$("timeline"),list=$("list"),scroll=tl.scrollLeft,boardScroll=list.scrollTop;
  observer?.disconnect();tl.replaceChildren();list.replaceChildren();list.classList.toggle("gridView",gridView);$("orderView").textContent=gridView?"List view":"Grid view";
@@ -526,6 +557,7 @@ document.addEventListener("scroll",()=>{$("menu").hidden=true},true);
 window.addEventListener("resize",()=>{$("menu").hidden=true});
 $("playTimeline").onclick=toggleTimeline;
 $("mutePreview").onclick=()=>{project.previewMuted=!project.previewMuted;dirty=true;syncMute();render()};
+$<HTMLSelectElement>("previewSubtitle").onchange=e=>{previewLanguage=(e.target as HTMLSelectElement).value;clearPreviewSubtitles();syncPreviewSubtitles()};
 $("fullscreenPreview").onclick=()=>void run(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await $("workspace").requestFullscreen()});
 document.addEventListener("fullscreenchange",()=>{$("fullscreenPreview").textContent=document.fullscreenElement?"Exit fullscreen":"Fullscreen"});
 video().onclick=toggleTimeline;

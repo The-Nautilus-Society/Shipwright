@@ -129,17 +129,22 @@ struct Format { duration: Option<String> }
 struct RawStream {
     codec_type: Option<String>, codec_name: Option<String>, width: Option<u32>, height: Option<u32>,
     pix_fmt: Option<String>, time_base: Option<String>, r_frame_rate: Option<String>, sample_rate: Option<String>, channels: Option<u32>,
+    #[serde(default)] tags:BTreeMap<String,String>,
 }
 pub(crate) fn probe(path: &Path, ffprobe: &str) -> Result<(u64,Vec<Stream>)> {
+    probe_with_audio_language(path,ffprobe).map(|(duration,streams,_)|(duration,streams))
+}
+fn probe_with_audio_language(path: &Path, ffprobe: &str) -> Result<(u64,Vec<Stream>,Option<String>)> {
     let mut cmd = Command::new(if ffprobe.trim().is_empty() { "ffprobe" } else { ffprobe });
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-    let output = cmd.args(["-v","error","-show_entries","format=duration:stream=codec_type,codec_name,width,height,pix_fmt,time_base,r_frame_rate,sample_rate,channels","-of","json"]).arg(path).output().map_err(|e| format!("Cannot start ffprobe: {e}"))?;
+    let output = cmd.args(["-v","error","-show_entries","format=duration:stream=codec_type,codec_name,width,height,pix_fmt,time_base,r_frame_rate,sample_rate,channels:stream_tags=language","-of","json"]).arg(path).output().map_err(|e| format!("Cannot start ffprobe: {e}"))?;
     if !output.status.success() { return Err(format!("ffprobe could not inspect {}: {}", path.display(), String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>())); }
     let p: Probe = serde_json::from_slice(&output.stdout).map_err(err)?;
     let secs = p.format.duration.and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite() && *s>0.0 && *s<1e9).ok_or("Unknown clip duration")?;
+    let language=p.streams.iter().find(|s|s.codec_type.as_deref()==Some("audio")).and_then(|s|s.tags.get("language")).cloned();
     let streams:Vec<_> = p.streams.into_iter().map(|s| Stream { codec_type:s.codec_type.unwrap_or_default(),codec_name:s.codec_name.unwrap_or_default(),width:s.width,height:s.height,pix_fmt:s.pix_fmt,time_base:s.time_base,r_frame_rate:s.r_frame_rate,sample_rate:s.sample_rate,channels:s.channels }).collect();
     if !streams.iter().any(|s| s.codec_type=="video") { return Err("File has no video stream".into()); }
-    Ok(((secs*1000.0).round() as u64,streams))
+    Ok(((secs*1000.0).round() as u64,streams,language))
 }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
@@ -258,13 +263,30 @@ fn parse_srt(text: &str, duration: u64) -> Result<Vec<(u64,u64,String)>> {
     Ok(cues)
 }
 fn read_srt(path: &str) -> Result<String> {
-    let bytes=fs::read(path).map_err(err)?;
+    decode_srt(fs::read(path).map_err(err)?)
+}
+fn decode_srt(bytes:Vec<u8>)->Result<String>{
     if bytes.starts_with(&[0xff,0xfe]) || bytes.starts_with(&[0xfe,0xff]) {
         if (bytes.len()-2)%2!=0 { return Err("Invalid UTF-16 subtitle".into()); }
         let le=bytes[0]==0xff;
         let units:Vec<_>=bytes[2..].chunks_exact(2).map(|x|if le{u16::from_le_bytes([x[0],x[1]])}else{u16::from_be_bytes([x[0],x[1]])}).collect();
         String::from_utf16(&units).map_err(err)
     } else { String::from_utf8(bytes).map_err(|_|"Subtitle is not UTF-8 or BOM-marked UTF-16".into()) }
+}
+fn intersect_cue(a:u64,b:u64,start:u64,end:u64)->Option<(u64,u64)>{
+    let (a,b)=(a.max(start),b.min(end));(a<b).then_some((a,b))
+}
+pub(crate) fn preview_subtitle_cues(path:&Path,duration:u64,start:u64,end:u64)->Result<Vec<(u64,u64,String)>>{
+    use std::io::Read;
+    if !path.is_absolute()||!path.extension().is_some_and(|e|e.eq_ignore_ascii_case("srt"))||!path.is_file(){return Err("Select an existing SubRip (.srt) file.".into())}
+    if start>=end||end>duration{return Err("Invalid subtitle preview range.".into())}
+    const LIMIT:u64=16*1024*1024;
+    let mut bytes=Vec::new();fs::File::open(path).map_err(err)?.take(LIMIT+1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64>LIMIT{return Err("Subtitle preview file exceeds 16 MiB.".into())}
+    Ok(parse_srt(&decode_srt(bytes)?,duration)?.into_iter().filter_map(|(a,b,text)|intersect_cue(a,b,start,end).map(|(a,b)|(a,b,text))).collect())
+}
+fn subtitle_language<'a>(tracks:&'a TrackMetadata,source:&'a str)->&'a str{
+    tracks.subtitle_languages.get(source).filter(|s|!s.is_empty()).map(String::as_str).unwrap_or(source)
 }
 fn validate_streams(p: &Project) -> Result<()> {
     let first=p.clips.first().ok_or("Timeline is empty")?;
@@ -297,9 +319,11 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
     let mut metadata=";FFMETADATA1\n".to_owned();
     let mut all_cues: BTreeMap<String,Vec<(u64,u64,String)>>=BTreeMap::new();
     let mut cursor=0u64;
+    let mut first_audio_language=None;
     for clip in &p.clips {
         if !Path::new(&clip.path).is_file() {return Err(format!("Missing clip: {}",clip.label))}
-        let (actual_ms, actual_streams) = probe(Path::new(&clip.path), ffprobe)?;
+        let (actual_ms, actual_streams, language) = probe_with_audio_language(Path::new(&clip.path), ffprobe)?;
+        if cursor==0{first_audio_language=language;}
         if actual_ms != clip.duration_ms || actual_streams != clip.streams { return Err(format!("Clip metadata changed: {}; import it again before exporting.", clip.label)); }
         let mut languages=BTreeSet::new();
         let mut subtitles=Vec::new();
@@ -333,9 +357,7 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
             } else { concat.push_str(&escape_concat(&clip.path)?); }
             for (lang,cues) in &subtitles {
                 for (a,b,text) in cues {
-                    let a=(*a).max(clip.trim_start_ms);
-                    let b=(*b).min(clip.trim_end());
-                    if a<b { all_cues.entry(lang.clone()).or_default().push((cursor+(a-clip.trim_start_ms),cursor+(b-clip.trim_start_ms),text.clone())); }
+                    if let Some((a,b))=intersect_cue(*a,*b,clip.trim_start_ms,clip.trim_end()){all_cues.entry(lang.clone()).or_default().push((cursor+(a-clip.trim_start_ms),cursor+(b-clip.trim_start_ms),text.clone()));}
                 }
             }
             cursor=next;
@@ -359,10 +381,13 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         1
     };
     args.extend(["-f".into(),"ffmetadata".into(),"-i".into(),"chapters.ffmetadata".into()]);
-    let source_languages:Vec<_>=all_cues.keys().cloned().collect();
-    for (lang,cues) in all_cues {
+    let t=&p.tracks;
+    let mut source_languages:Vec<_>=all_cues.keys().cloned().collect();
+    source_languages.sort_by_key(|source|subtitle_language(t,source)!="eng");
+    for lang in &source_languages {
+        let cues=&all_cues[lang];
         let mut srt=String::new();
-        for (i,(a,b,txt)) in cues.into_iter().enumerate(){srt.push_str(&format!("{}\n{} --> {}\n{}\n\n",i+1,stamp(a),stamp(b),txt))}
+        for (i,(a,b,txt)) in cues.iter().enumerate(){srt.push_str(&format!("{}\n{} --> {}\n{}\n\n",i+1,stamp(*a),stamp(*b),txt))}
         let filename=format!("subtitles-{lang}.srt");
         fs::write(dir.join(&filename),srt).map_err(err)?;
         args.extend(["-i".into(),filename]);
@@ -378,7 +403,6 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         args.extend(["-map_metadata:s:v:0".into(),"0:s:v:0".into()]);
         if audio.is_some(){args.extend(["-map_metadata:s:a:0".into(),"0:s:a:0".into()]);}
     }
-    let t=&p.tracks;
     if !t.video_language.is_empty(){args.extend(["-metadata:s:v:0".into(),format!("language={}",t.video_language)])}
     if p.clips[0].streams.iter().any(|s|s.codec_type=="audio")&&!t.audio_language.is_empty(){args.extend(["-metadata:s:a:0".into(),format!("language={}",t.audio_language)])}
     let mut video_title=t.video_title.clone();
@@ -388,10 +412,13 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
     }
     if !video_title.is_empty(){args.extend(["-metadata:s:v:0".into(),format!("title={video_title}"),"-metadata:s:v:0".into(),format!("handler_name={video_title}")])}
     let mut languages=Vec::new();
+    let audio_language=if t.audio_language.is_empty(){first_audio_language.as_deref().unwrap_or("")}else{&t.audio_language};
+    let japanese_audio=audio.is_some()&&(audio_language.eq_ignore_ascii_case("jpn")||audio_language.eq_ignore_ascii_case("ja"));
     for (i,source) in source_languages.iter().enumerate() {
-        let lang=t.subtitle_languages.get(source).filter(|s|!s.is_empty()).unwrap_or(source);
-        args.extend(["-map".into(),format!("{}:s:0",i+metadata_index+1),format!("-metadata:s:s:{i}"),format!("language={lang}")]);
-        languages.push(lang.clone());
+        let lang=subtitle_language(t,source);
+        let disposition=if i==0&&lang=="eng"&&japanese_audio{"default"}else{"0"};
+        args.extend(["-map".into(),format!("{}:s:0",i+metadata_index+1),format!("-metadata:s:s:{i}"),format!("language={lang}"),format!("-disposition:s:{i}"),disposition.into()]);
+        languages.push(lang.to_owned());
     }
     let filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps=60",c.width,c.height,c.x,c.y)} else {"fps=60".into()};
     let mut video_args=p.encoder.video_args(filter,p.crf,&p.preset);
@@ -431,6 +458,15 @@ mod tests {
         assert!(!roundtrip.preview_muted);
     }
     #[test] fn subtitle_names(){ assert_eq!(subtitle_key(Path::new("A03sub1.mp4.eng.srt")),("a03sub1".into(),"eng".into())); assert_eq!(subtitle_key(Path::new("A03sub1_4K_60FPS_SDR.chn.srt")),("a03sub1".into(),"zho".into())); }
+    #[test] fn preview_subtitles_use_source_timing_and_same_parser(){
+        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("clip.eng.SRT");
+        let text="1\r\n00:00:00,010 --> 00:00:00,100\r\nExcluded\r\n\r\n2\r\n00:00:00,100 --> 00:00:00,300\r\n<i>First line</i>\r\n日本語\r\n\r\n3\r\n00:00:00,600 --> 00:00:00,900\r\nEnd overlap\r\n";
+        let mut bytes=vec![0xff,0xfe];for unit in text.encode_utf16(){bytes.extend(unit.to_le_bytes());}fs::write(&path,bytes).unwrap();
+        assert_eq!(preview_subtitle_cues(&path,1000,125,642).unwrap(),vec![(125,300,"<i>First line</i>\n日本語".into()),(600,642,"End overlap".into())]);
+        assert!(preview_subtitle_cues(&path,1000,642,125).is_err());
+        let bad=tmp.path().join("bad.txt");fs::write(&bad,text).unwrap();assert!(preview_subtitle_cues(&bad,1000,0,1000).is_err());
+        fs::write(&path,"1\n00:00:00,100 --> 00:00:01,100\nInvalid\n").unwrap();assert!(preview_subtitle_cues(&path,1000,0,1000).is_err());
+    }
     #[test]
     fn older_projects_use_cpu_and_preserve_encoder_profiles() {
         let original=r#"{"version":1,"name":"Old project","clips":[],"crf":18,"preset":"slow","crop":null}"#;
@@ -575,7 +611,7 @@ mod tests {
         if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err() { return; }
         let tmp=tempfile::tempdir().unwrap();
         let src=tmp.path().join("clip.mp4");
-        let generated=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=c=blue:s=64x64:r=60:d=1","-f","lavfi","-i","sine=frequency=440:duration=1","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-shortest"]).arg(&src).output().unwrap();
+        let generated=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=c=blue:s=64x64:r=60:d=1","-f","lavfi","-i","sine=frequency=440:duration=1","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-metadata:s:a:0","language=jpn","-shortest"]).arg(&src).output().unwrap();
         assert!(generated.status.success(),"{}",String::from_utf8_lossy(&generated.stderr));
         fs::write(tmp.path().join("clip.eng.srt"),"1\n00:00:00,200 --> 00:00:00,700\nSynthetic caption\n").unwrap();
         fs::write(tmp.path().join("clip.zho.srt"),"1\n00:00:00,300 --> 00:00:00,800\nSecond caption\n").unwrap();
@@ -587,6 +623,13 @@ mod tests {
         assert_eq!(import_files(vec![second], "ffprobe").unwrap().clips.len(),1);
         assert_eq!(clips.len(),1); clips[0].repeats=2;
         let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        let has_pair=|args:&[String],flag:&str,value:&str|args.windows(2).any(|w|w[0]==flag&&w[1]==value);
+        let inherited=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+        assert_eq!(inherited.languages,vec!["eng".to_owned(),"zho".to_owned()]);
+        assert!(has_pair(&inherited.args,"-disposition:s:0","default")&&has_pair(&inherited.args,"-disposition:s:1","0"));
+        p.tracks.audio_language="eng".into();
+        let english_audio=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+        assert!(has_pair(&english_audio.args,"-disposition:s:0","0")&&has_pair(&english_audio.args,"-disposition:s:1","0"));
         p.tracks.video_language="und".into();p.tracks.audio_language="jpn".into();p.tracks.hard_subtitle_language="eng".into();p.tracks.video_title="Synthetic video".into();
         p.tracks.subtitle_languages.insert("eng".into(),"fra".into());
         p.tracks.subtitle_languages.insert("zho".into(),"eng".into());
@@ -594,10 +637,10 @@ mod tests {
         let subtitles=fs::read_to_string(Path::new(&job.directory).join("subtitles-eng.srt")).unwrap();
         assert!(subtitles.contains("00:00:01,200 --> 00:00:01,700"));
         assert_eq!(job.duration_ms,2000);
-        assert_eq!(job.languages,vec!["fra".to_owned(),"eng".to_owned()]);
-        let has_pair=|args:&[String],flag:&str,value:&str|args.windows(2).any(|w|w[0]==flag&&w[1]==value);
+        assert_eq!(job.languages,vec!["eng".to_owned(),"fra".to_owned()]);
         assert!(has_pair(&job.args,"-c:v","libx265")&&has_pair(&job.args,"-crf","20"));
-        assert!(has_pair(&job.args,"-metadata:s:a:0","language=jpn")&&has_pair(&job.args,"-metadata:s:s:0","language=fra")&&has_pair(&job.args,"-metadata:s:s:1","language=eng"));
+        assert!(has_pair(&job.args,"-metadata:s:a:0","language=jpn")&&has_pair(&job.args,"-metadata:s:s:0","language=eng")&&has_pair(&job.args,"-metadata:s:s:1","language=fra"));
+        assert!(has_pair(&job.args,"-disposition:s:0","default")&&has_pair(&job.args,"-disposition:s:1","0"));
         assert!(has_pair(&job.args,"-metadata:s:v:0","handler_name=Synthetic video · Hardcoded subtitles (eng)"));
         let roundtrip:Project=serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
         assert_eq!(roundtrip.tracks.audio_language,"jpn");
@@ -617,14 +660,16 @@ mod tests {
         assert!((1900..=2100).contains(&duration));
         assert!(streams.iter().any(|s|s.codec_name=="hevc"));
         assert_eq!(streams.iter().filter(|s|s.codec_name=="mov_text").count(),2);
-        let meta=Command::new("ffprobe").args(["-v","error","-show_entries","stream=codec_type:stream_tags=language,handler_name","-of","json"]).arg(&result).output().unwrap();
+        let meta=Command::new("ffprobe").args(["-v","error","-show_entries","stream=codec_type:stream_tags=language,handler_name:stream_disposition=default,forced","-of","json"]).arg(&result).output().unwrap();
         assert!(meta.status.success());
         let meta:serde_json::Value=serde_json::from_slice(&meta.stdout).unwrap();
         let tracks=meta["streams"].as_array().unwrap();
         assert!(tracks.iter().any(|s|s["codec_type"]=="video"&&s["tags"]["handler_name"]=="Synthetic video · Hardcoded subtitles (eng)"));
         assert!(tracks.iter().any(|s|s["codec_type"]=="audio"&&s["tags"]["language"]=="jpn"));
-        assert!(tracks.iter().any(|s|s["codec_type"]=="subtitle"&&s["tags"]["language"]=="fra"));
-        assert!(tracks.iter().any(|s|s["codec_type"]=="subtitle"&&s["tags"]["language"]=="eng"));
+        let subs:Vec<_>=tracks.iter().filter(|s|s["codec_type"]=="subtitle").collect();
+        assert_eq!(subs.len(),2);assert_eq!(subs[0]["tags"]["language"],"eng");assert_eq!(subs[1]["tags"]["language"],"fra");
+        assert_eq!(subs[0]["disposition"]["default"],1);assert_eq!(subs[1]["disposition"]["default"],0);
+        assert!(subs.iter().all(|s|s["disposition"]["forced"]==0));
     }
 
 }

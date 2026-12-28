@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12 Nightly – subtitle previews and track defaults
+
+- Render attached SRT subtitles directly in the video preview, including source trims, repeats and timeline seeks. Choose a language or Off; English is preferred when available. Subtitle preview does not burn subtitles into the source or output.
+- Keep each subtitle language together across imported clips and put the English output track first, including language metadata overrides. When audio is tagged Japanese, mark the English subtitle track default, not forced; other tracks remain selectable.
+
 ## 0.1.11 Nightly – non-destructive clip trimming (#2)
 
 - Open Clip details or right-click Trim clip to set a source start/end in seconds with millisecond precision, capture either point from the preview, or reset the full source. Original media paths, hashes and source duration remain unchanged.
