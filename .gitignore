@@ -1,0 +1,17 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.shipwright.json
+*.ffconcat
+*.ffmetadata
+*.srt
+*.mp4
+*.mkv
+*.wmv
+*.avi
+*.key
+*.key.pub
+.env*
+
+src-tauri/icons/

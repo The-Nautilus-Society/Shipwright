@@ -1,0 +1,14 @@
+import fs from "node:fs";
+const path="src-tauri/tauri.conf.json";
+const config=JSON.parse(fs.readFileSync(path,"utf8"));
+const version=process.env.SHIPWRIGHT_VERSION;
+const channel=process.env.SHIPWRIGHT_CHANNEL;
+if(!/^\d+\.\d+\.\d+$/.test(version??"")||!["stable","nightly"].includes(channel))throw Error("Invalid release build configuration");
+const signed=process.env.SHIPWRIGHT_SIGNED==="1";
+const key=process.env.SHIPWRIGHT_UPDATE_PUBKEY??"";
+if(signed&&!key.trim())throw Error("Signed release requires Shipwright's public key");
+config.version=version;
+config.bundle.createUpdaterArtifacts=signed;
+config.plugins.updater.pubkey=key;
+config.plugins.updater.endpoints=[channel==="nightly"?"https://github.com/The-Nautilus-Society/Shipwright/releases/download/nightly/latest.json":"https://github.com/The-Nautilus-Society/Shipwright/releases/latest/download/latest.json"];
+fs.writeFileSync(path,JSON.stringify(config,null,2)+"\n");
