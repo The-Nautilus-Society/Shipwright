@@ -1,20 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import {releaseFiles} from "./release-files.mjs";
 
-const [artifactDir, out, version] = process.argv.slice(2);
+const [artifactDir, out, version, mode="full", existingManifest] = process.argv.slice(2);
+if(!["core","full"].includes(mode))throw Error("Invalid release platform set");
 if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) throw Error("Invalid release version");
 const repo = "The-Nautilus-Society/Shipwright";
-const files = {
-  nsis: `Shipwright_${version}_x64-setup.exe`,
-  msi: `Shipwright_${version}_x64_en-US.msi`,
-  portable: `Shipwright_${version}_x64-portable.exe`,
-  zip: `Shipwright_${version}_x64-portable.zip`,
-  appimage: `Shipwright_${version}_amd64.AppImage`,
-  deb: `Shipwright_${version}_amd64.deb`,
-  rpm: `Shipwright-${version}-1.x86_64.rpm`,
-  mac: "Shipwright_universal.app.tar.gz",
-};
+const {dmg,...files}=releaseFiles(version);
 const mapping = {
   "darwin-aarch64":files.mac, "darwin-x86_64":files.mac,
   "darwin-aarch64-app":files.mac, "darwin-x86_64-app":files.mac,
@@ -22,7 +15,9 @@ const mapping = {
   "linux-x86_64-deb":files.deb, "linux-x86_64-rpm":files.rpm,
   "windows-x86_64":files.nsis, "windows-x86_64-nsis":files.nsis, "windows-x86_64-msi":files.msi,
 };
-const needed = new Set([...Object.values(files).flatMap(name=>[name,name+".sig"]),`Shipwright_${version}_universal.dmg`]);
+const payloads=Object.values(files).filter(name=>mode==="full"||name!==files.mac);
+const needed = new Set(payloads.flatMap(name=>[name,name+".sig"]));
+if(mode==="full")needed.add(dmg);
 const found = new Map();
 function scan(dir) {
   for (const entry of fs.readdirSync(dir,{withFileTypes:true})) {
@@ -45,7 +40,7 @@ const rawKey=Buffer.from(publicKeyText.split(/\r?\n/)[1]??"","base64");
 if(rawKey.length!==42)throw Error("Invalid release public key");
 const key=crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),rawKey.subarray(10)]),format:"der",type:"spki"});
 const signatures={};
-for(const name of Object.values(files)){
+for(const name of payloads){
   const data=fs.readFileSync(found.get(name));
   const signature=fs.readFileSync(found.get(name+".sig"),"utf8").trim();
   const lines=Buffer.from(signature,"base64").toString("utf8").split(/\r?\n/);
@@ -69,9 +64,20 @@ const body=lines.slice(first,next<0?undefined:next).join("\n").trim();
 if(!body)throw Error("No current release notes");
 fs.mkdirSync(out,{recursive:true});
 for(const name of needed)fs.copyFileSync(found.get(name),path.join(out,name),fs.constants.COPYFILE_EXCL);
-const platforms=Object.fromEntries(Object.entries(mapping).map(([target,name])=>[target,{
+const platforms=Object.fromEntries(Object.entries(mapping).filter(([,name])=>payloads.includes(name)).map(([target,name])=>[target,{
   url:`https://github.com/${repo}/releases/download/v${version}/${name}`,signature:signatures[name],
 }]));
-fs.writeFileSync(path.join(out,"latest.json"),JSON.stringify({version,notes:body,pub_date:new Date().toISOString(),platforms},null,2)+"\n",{flag:"wx"});
+let manifest={version,notes:body,pub_date:new Date().toISOString(),platforms};
+if(existingManifest){
+  const previous=JSON.parse(fs.readFileSync(existingManifest,"utf8"));
+  const core=Object.keys(platforms).filter(target=>!target.startsWith("darwin-"));
+  const keys=Object.keys(previous.platforms??{});
+  if(mode==="core"&&keys.some(target=>target.startsWith("darwin-")))throw Error("Existing manifest includes Mac; verify as full");
+  const expectedKeys=keys.some(target=>target.startsWith("darwin-"))?Object.keys(platforms):core;
+  if(previous.version!==version||previous.notes!==body||!Number.isFinite(Date.parse(previous.pub_date))||
+     keys.length!==expectedKeys.length||!expectedKeys.every(target=>keys.includes(target)&&previous.platforms[target].url===platforms[target].url&&previous.platforms[target].signature===platforms[target].signature))throw Error("Existing manifest does not match signed exact-version assets");
+  manifest.pub_date=previous.pub_date;
+}
+fs.writeFileSync(path.join(out,"latest.json"),JSON.stringify(manifest,null,2)+"\n",{flag:"wx"});
 fs.writeFileSync(path.join(out,"notes.md"),body+"\n",{flag:"wx"});
 console.log("Verified all "+Object.keys(signatures).length+" signed artifacts; generated "+Object.keys(platforms).length+" platform entries.");

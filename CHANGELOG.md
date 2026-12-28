@@ -1,11 +1,22 @@
 # Changelog
 
-## Nightly – reliable release publishing
+## 0.1.9 Nightly – adjustable preview and merged timeline
+
+- Drag the clip-order splitter or the preview’s lower edge to resize independently; keyboard arrow controls and saved sizes are supported.
+- Replace the player’s separate scrubber with the single merged elapsed/total timeline, including chapter sections and repeat dividers.
+- Preview audio starts muted by default, and the saved project retains its explicit mute preference.
+- Close ordinary settings, changelog and clip details dialogs by clicking outside or pressing Escape; progress and save-confirmation dialogs stay protected.
+- HEVC hardware encoding for NVIDIA NVENC, AMD AMF and Intel Quick Sync: only show encoders that pass a real synthetic Main10 test on the configured FFmpeg/device. CPU libx265 remains the default, with independent quality controls and presets for each encoder.
+- Set video and audio language, independent soft-subtitle track languages, and optional video title/hardcoded subtitle language in Encode settings. Existing projects preserve their original language handling.
+- Close Shipwright for a portable update only after the helper verifies the live parent and signed staged executable, then wait on the original process handle and retry temporary file locks. Keep a separate diagnostic log and result for each attempt. Updating from 0.1.8 to 0.1.9 still uses the old 0.1.8 helper once; the handshake applies to later updates from 0.1.9.
+- Publish verified Windows and Linux Nightly downloads without waiting for macOS. If Mac packages arrive later, attach them to the same release without rolling back the updater feed. Stable releases still require all platforms.
+
+## 0.1.8 Nightly – reliable release publishing
 
 - Build Windows, Linux and macOS in parallel but publish through a single release writer. Merge all platform entries into one updater manifest, verify signed artifact bytes and version-bound names, and reject missing or duplicate assets before publication.
 - This is a release-pipeline fix and the next signed portable update target for testing the in-place 0.1.7 updater.
 
-## Nightly – signed portable updates and changelog
+## 0.1.7 Nightly – signed portable updates and changelog
 
 - Left-click the installed version badge to open the complete release history; right-click to check for updates. Show installed/newer builds and filter from the installed release.
 - Windows x64 portable updates download the exact version-bound, independently signed EXE, stage it beside the portable installation, then wait for the previous process to exit before replacing it. Keep the previous executable for rollback, never invoke MSI, and preserve Shipwright-data.

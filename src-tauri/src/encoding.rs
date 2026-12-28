@@ -10,13 +10,13 @@ pub struct JobStatus {
 }
 #[derive(Default)]
 pub struct Runner {
-    last:Mutex<Option<ExportJob>>,
+    last:Mutex<Option<(ExportJob,String,String)>>,
     status:Arc<Mutex<JobStatus>>,
     child:Arc<Mutex<Option<Child>>>,
 }
 impl Runner {
-    pub fn remember(&self,job:ExportJob)->Result<(),String>{
-        *self.last.lock().map_err(|e|e.to_string())?=Some(job);Ok(())
+    pub fn remember(&self,job:ExportJob,ffmpeg:&str,ffprobe:&str)->Result<(),String>{
+        *self.last.lock().map_err(|e|e.to_string())?=Some((job,ffmpeg.to_owned(),ffprobe.to_owned()));Ok(())
     }
     pub fn status(&self)->Result<JobStatus,String>{
         Ok(self.status.lock().map_err(|e|e.to_string())?.clone())
@@ -24,7 +24,8 @@ impl Runner {
     pub fn start(&self,ffmpeg:&str,ffprobe:&str)->Result<(),String>{
         let mut status=self.status.lock().map_err(|e|e.to_string())?;
         if ["running","cancelling","verifying"].contains(&status.state.as_str()){return Err("An encode is already running".into())}
-        let job=self.last.lock().map_err(|e|e.to_string())?.clone().ok_or("Export a job first")?;
+        let (job,prepared_ffmpeg,prepared_ffprobe)=self.last.lock().map_err(|e|e.to_string())?.clone().ok_or("Export a job first")?;
+        if ffmpeg!=prepared_ffmpeg || ffprobe!=prepared_ffprobe {return Err("Media tool paths changed. Recheck encoders and prepare a new job.".into())}
         let dir=Path::new(&job.directory);
         if dir.join("output.mp4").exists(){return Err("Output already exists. Export a new job rather than replacing it.".into())}
         let log=OpenOptions::new().create_new(true).write(true).open(dir.join("ffmpeg.log")).map_err(|e|format!("Cannot create fresh job log: {e}. Export a new job."))?;
@@ -49,8 +50,9 @@ impl Runner {
             }else{false};
             if verify {
                 let measured=crate::project::probe(&output,&ffprobe);
+                let main10=crate::encoders::verify_main10(&output,&ffprobe).is_ok();
                 if let Ok(mut s)=shared.lock(){
-                    let valid=measured.ok().is_some_and(|(duration,streams)|duration.abs_diff(s.total_ms)<=1000.max(s.total_ms/200)
+                    let valid=main10 && measured.ok().is_some_and(|(duration,streams)|duration.abs_diff(s.total_ms)<=1000.max(s.total_ms/200)
                         && streams.iter().any(|v|v.codec_type=="video"&&v.codec_name=="hevc"&&v.pix_fmt.as_deref()==Some("yuv420p10le")&&v.r_frame_rate.as_deref()==Some("60/1"))
                         && streams.iter().filter(|v|v.codec_type=="subtitle").count()==expected_subtitles);
                     if valid {s.encoded_ms=s.total_ms;s.state="complete".into();s.message="Output duration, HEVC Main10, 60 fps and subtitle track count verified. Check playback before archiving.".into();}

@@ -1,9 +1,11 @@
 mod project;
 mod media;
 mod encoding;
+mod encoders;
 mod identity;
 mod tools;
 mod updates;
+#[cfg(any(windows,test))] mod update_handshake;
 use project::{Project, ExportJob};
 use std::{fs, path::{Path,PathBuf}};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -39,7 +41,7 @@ fn tool_path(data:&Path, requested:&str, other:&str, name:&str)->(String,bool){
         candidates.push(binary);
     }
     for candidate in &candidates{
-        if media::command(candidate).arg("-version").output().is_ok_and(|o|o.status.success()){return (tools::relative_setting(data,candidate),true);}
+        if encoders::tool_works(candidate){return (tools::relative_setting(data,candidate),true);}
     }
     (requested.to_owned(),false)
 }
@@ -87,10 +89,24 @@ fn load_project(app: AppHandle, path: String) -> Result<Project, String> {
     Ok(p)
 }
 #[tauri::command]
-async fn export_job(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>,project: Project, directory: String, ffprobe: String) -> Result<ExportJob, String> {
+async fn detect_encoders(state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,ffmpeg:String,ffprobe:String,force:bool)->Result<Vec<encoders::EncoderCapability>,String>{
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);
     let ffprobe=tools::resolve(&state.data,&ffprobe);
-    let job=tauri::async_runtime::spawn_blocking(move || project::export(&project, Path::new(&directory), &ffprobe)).await.map_err(|e| e.to_string())??;
-    runner.remember(job.clone())?;
+    let cache=cache.inner().clone();
+    tauri::async_runtime::spawn_blocking(move||cache.detect(&ffmpeg,&ffprobe,force)).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn export_job(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,project: Project, directory: String, ffmpeg:String,ffprobe: String) -> Result<ExportJob, String> {
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);
+    let ffprobe=tools::resolve(&state.data,&ffprobe);
+    let cache=cache.inner().clone();
+    let (job,ffmpeg,ffprobe)=tauri::async_runtime::spawn_blocking(move ||{
+        project.validate()?;
+        cache.require(project.encoder.selected,&ffmpeg,&ffprobe)?;
+        let job=project::export(&project,Path::new(&directory),&ffprobe)?;
+        Ok::<_,String>((job,ffmpeg,ffprobe))
+    }).await.map_err(|e|e.to_string())??;
+    runner.remember(job.clone(),&ffmpeg,&ffprobe)?;
     Ok(job)
 }
 #[tauri::command]
@@ -157,7 +173,7 @@ fn signing_enabled() -> bool { option_env!("SHIPWRIGHT_SIGNED") == Some("1") }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if updates::run_helper_if_requested(){return}
-    tauri::Builder::default().manage(encoding::Runner::default()).manage(identity::SaveState::default())
+    tauri::Builder::default().manage(encoding::Runner::default()).manage(encoders::EncoderCache::default()).manage(identity::SaveState::default())
         .plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app|{
@@ -169,6 +185,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![updates::release_history, updates::open_release, updates::install_portable_update, updates::portable_update_result, updates::portable_update_supported, import_clips, check_tools, detect_encoders, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }

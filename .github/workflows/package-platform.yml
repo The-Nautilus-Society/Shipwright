@@ -1,0 +1,88 @@
+name: Build one Shipwright platform
+on:
+  workflow_call:
+    inputs:
+      platform: {type: string, required: true}
+      runner: {type: string, required: true}
+      version: {type: string, required: true}
+      channel: {type: string, required: true}
+      signed: {type: string, required: true}
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    env:
+      SHIPWRIGHT_PLATFORM: ${{ inputs.platform }}
+      SHIPWRIGHT_VERSION: ${{ inputs.version }}
+      SHIPWRIGHT_CHANNEL: ${{ inputs.channel }}
+      SHIPWRIGHT_SIGNED: ${{ inputs.signed }}
+      SHIPWRIGHT_UPDATE_PUBKEY: ${{ vars.SHIPWRIGHT_UPDATE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.platform == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - if: inputs.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - run: npm ci
+      - run: npm run tauri -- icon icon.svg
+      - run: node scripts/configure-build.mjs
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+        env:
+          SHIPWRIGHT_TEST_DOWNLOAD: ${{ inputs.platform == 'windows' && '1' || '' }}
+      - name: Build Windows or Linux for the single publisher
+        if: inputs.platform != 'macos'
+        run: npm run tauri -- build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Build universal macOS for later attachment
+        if: inputs.platform == 'macos'
+        run: npm run tauri -- build --target universal-apple-darwin
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Create signed Windows portable ZIP
+        if: inputs.platform == 'windows'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'shipwright-portable'
+          New-Item -ItemType Directory -Path $stage, 'portable-output' -Force | Out-Null
+          $exe = "portable-output/Shipwright_${env:SHIPWRIGHT_VERSION}_x64-portable.exe"
+          $zip = "portable-output/Shipwright_${env:SHIPWRIGHT_VERSION}_x64-portable.zip"
+          Copy-Item -LiteralPath 'src-tauri/target/release/shipwright.exe' -Destination (Join-Path $stage 'Shipwright.exe')
+          Copy-Item -LiteralPath (Join-Path $stage 'Shipwright.exe') -Destination $exe
+          Copy-Item -LiteralPath LICENSE -Destination (Join-Path $stage 'LICENSE.txt')
+          Copy-Item -LiteralPath THIRD_PARTY_NOTICES.md -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
+          New-Item -ItemType File -Path (Join-Path $stage 'portable') | Out-Null
+          Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Value 'Extract the whole ZIP into a writable folder. Shipwright-data is created beside the executable. Check for signed portable updates from the version badge. To manually update, close Shipwright and replace Shipwright.exe only. Preserve the portable marker and data folder. MSI/NSIS are not used in portable mode.'
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          if ($env:SHIPWRIGHT_SIGNED -eq '1') {
+            npm run tauri -- signer sign --app-version $env:SHIPWRIGHT_VERSION $exe
+            if ($LASTEXITCODE -ne 0) { throw 'Portable EXE signing failed' }
+            npm run tauri -- signer sign --app-version $env:SHIPWRIGHT_VERSION $zip
+            if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP signing failed' }
+          }
+      - name: Stage only final release artifacts
+        run: node scripts/stage-platform-artifacts.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shipwright-${{ inputs.platform }}-${{ inputs.version }}
+          path: release-artifacts/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14

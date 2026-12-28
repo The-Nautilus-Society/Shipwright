@@ -96,3 +96,30 @@ dialog .tools{margin-top:12px}
 
 .buildBadge{font-size:11px;vertical-align:middle;cursor:pointer}.buildBadge.available{background:#40365e;color:#ddd0ff;border-color:var(--accent)}
 #changelogDialog{width:min(900px,95vw);max-height:88vh}.changelogMeta{margin:12px 0;align-items:center;font-size:12px}.onlyNew{margin-left:auto;display:flex;gap:4px;align-items:center;color:#a3aec3}#changelogList{max-height:62vh;overflow:auto;display:grid;gap:7px}.releaseEntry{padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:#151a24}.releaseEntry.current{border-color:var(--accent)}.releaseEntry.newer{background:#2b2940}.releaseHead span{color:#bfaaff;font-size:11px;border:1px solid var(--line);padding:2px 5px;border-radius:4px}.releaseHead small:last-child{margin-left:auto}.releaseEntry h3{margin:6px 0 3px}.releaseEntry pre{margin:0;white-space:pre-wrap;font-family:inherit;font-size:12px;line-height:1.45}.releaseEntry pre:empty{display:none}#olderReleases{margin-top:8px}#olderReleases[hidden],#changelogInstall[hidden]{display:none}#updateProgressBar{width:100%;accent-color:var(--accent)}
+
+/* Separators keep the order board and preview independently resizable. */
+main{grid-template-columns:minmax(0,1fr) 9px clamp(315px,var(--board-width,47%),calc(100% - 380px));gap:4px}
+.splitter{border-radius:4px;background:transparent;touch-action:none;outline-offset:1px}
+.splitter:hover,.splitter:focus-visible,.splitter.resizing{background:var(--accent)}
+.splitter.vertical{cursor:col-resize}
+.splitter.horizontal{height:8px;cursor:row-resize;margin:-5px 0}
+.preview{height:clamp(160px,var(--preview-height,302px),max(160px,calc(100vh - 200px)))}
+.previewFooter button{flex:none}
+.workspace:fullscreen{background:#101319;padding:12px;overflow:auto}
+.workspace:fullscreen .preview{height:calc(100vh - 250px);max-height:none}
+.timeReadout{margin-left:auto;font-variant-numeric:tabular-nums;font-size:13px;white-space:nowrap;color:#d6cdfa}
+.mergedScrubber{height:26px;position:relative;display:grid;align-items:center}
+.chapterTrack{position:absolute;inset:5px 8px;display:flex;overflow:hidden;border:1px solid var(--line);border-radius:4px;background:#242b39}
+.chapterTrack[hidden]{display:none}
+.chapterSegment{min-width:0;flex-basis:0;background-color:#394051;background-image:repeating-linear-gradient(to right,transparent 0,transparent calc(var(--repeat-width) - 1px),#161b25 calc(var(--repeat-width) - 1px),#161b25 var(--repeat-width));box-shadow:inset -1px 0 #d1c8fb}
+.chapterSegment.chapter{background-color:#7667bf}
+.chapterSegment:last-child{box-shadow:none}
+#playhead{position:relative;appearance:none;-webkit-appearance:none;width:100%;height:24px;padding:0;margin:0;background:transparent;border:0;cursor:pointer}
+#playhead::-webkit-slider-runnable-track{height:20px;background:transparent}
+#playhead::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:16px;height:20px;border:2px solid #fff;border-radius:4px;background:#a79bf2}
+#playhead::-moz-range-track{height:20px;background:transparent}
+#playhead::-moz-range-thumb{width:12px;height:16px;border:2px solid #fff;border-radius:4px;background:#a79bf2}
+#playhead:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+@media(max-width:760px){main{display:flex;flex-direction:column;overflow-y:auto}.workspace{overflow:visible;flex:none;padding-right:0}.board{min-height:350px;height:480px;flex:none}.splitter.vertical{display:none}.previewFooter{flex-wrap:wrap}.previewFooter span{flex-basis:100%}}
+
+#trackSettings .field{display:grid;grid-template-columns:minmax(140px,.8fr) minmax(0,1fr)}#trackSettings p{margin:6px 0;font-size:11px;color:#a3aec3}

@@ -11,9 +11,6 @@ on:
         default: false
 permissions:
   contents: read
-concurrency:
-  group: shipwright-package-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -48,86 +45,70 @@ jobs:
           echo "signed=$signed" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
-  package:
+  package_core:
     needs: plan
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: windows, runner: windows-latest, args: '' }
-          - { name: linux, runner: ubuntu-24.04, args: '' }
-          - { name: macos, runner: macos-latest, args: '--target universal-apple-darwin' }
-    runs-on: ${{ matrix.runner }}
+          - { name: windows, runner: windows-latest }
+          - { name: linux, runner: ubuntu-24.04 }
+    uses: ./.github/workflows/package-platform.yml
+    with:
+      platform: ${{ matrix.name }}
+      runner: ${{ matrix.runner }}
+      version: ${{ needs.plan.outputs.version }}
+      channel: ${{ needs.plan.outputs.channel }}
+      signed: ${{ needs.plan.outputs.signed }}
+    secrets: inherit
+  package_mac:
+    needs: plan
+    uses: ./.github/workflows/package-platform.yml
+    with:
+      platform: macos
+      runner: macos-latest
+      version: ${{ needs.plan.outputs.version }}
+      channel: ${{ needs.plan.outputs.channel }}
+      signed: ${{ needs.plan.outputs.signed }}
+    secrets: inherit
+  publish_core:
+    needs: [plan, package_core]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.channel == 'nightly'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: shipwright-release-writer
+      queue: max
+      cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write
     env:
-      SHIPWRIGHT_VERSION: ${{ needs.plan.outputs.version }}
-      SHIPWRIGHT_CHANNEL: ${{ needs.plan.outputs.channel }}
-      SHIPWRIGHT_SIGNED: ${{ needs.plan.outputs.signed }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
       SHIPWRIGHT_UPDATE_PUBKEY: ${{ vars.SHIPWRIGHT_UPDATE_PUBKEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
-          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
+          name: Shipwright-windows-${{ needs.plan.outputs.version }}
+          path: platform-artifacts/windows
+      - uses: actions/download-artifact@v4
         with:
-          workspaces: src-tauri
-      - if: matrix.name == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
-      - run: npm ci
-      - run: npm run tauri -- icon icon.svg
-      - run: node scripts/configure-build.mjs
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
-        env:
-          SHIPWRIGHT_TEST_DOWNLOAD: ${{ matrix.name == 'windows' && '1' || '' }}
-      - name: Build locally for the single publisher
-        run: npm run tauri -- build ${{ matrix.args }}
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      - name: Create signed Windows portable ZIP
-        if: matrix.name == 'windows'
-        shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $stage = Join-Path $env:RUNNER_TEMP 'shipwright-portable'
-          New-Item -ItemType Directory -Path $stage, 'portable-output' -Force | Out-Null
-          $exe = "portable-output/Shipwright_${env:SHIPWRIGHT_VERSION}_x64-portable.exe"
-          $zip = "portable-output/Shipwright_${env:SHIPWRIGHT_VERSION}_x64-portable.zip"
-          Copy-Item -LiteralPath 'src-tauri/target/release/shipwright.exe' -Destination (Join-Path $stage 'Shipwright.exe')
-          Copy-Item -LiteralPath (Join-Path $stage 'Shipwright.exe') -Destination $exe
-          Copy-Item -LiteralPath LICENSE -Destination (Join-Path $stage 'LICENSE.txt')
-          Copy-Item -LiteralPath THIRD_PARTY_NOTICES.md -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
-          New-Item -ItemType File -Path (Join-Path $stage 'portable') | Out-Null
-          Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Value 'Extract the whole ZIP into a writable folder. Shipwright-data is created beside the executable. Check for signed portable updates from the version badge. To manually update, close Shipwright and replace Shipwright.exe only. Preserve the portable marker and data folder. MSI/NSIS are not used in portable mode.'
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
-          if ($env:SHIPWRIGHT_SIGNED -eq '1') {
-            npm run tauri -- signer sign --app-version $env:SHIPWRIGHT_VERSION $exe
-            if ($LASTEXITCODE -ne 0) { throw 'Portable EXE signing failed' }
-            npm run tauri -- signer sign --app-version $env:SHIPWRIGHT_VERSION $zip
-            if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP signing failed' }
-          }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Shipwright-${{ matrix.name }}-${{ needs.plan.outputs.version }}
-          path: |
-            src-tauri/target/release/bundle/
-            src-tauri/target/*/release/bundle/
-            portable-output/
-          if-no-files-found: error
-          retention-days: 14
-  publish:
-    needs: [plan, package]
-    if: needs.plan.outputs.publish == 'true'
+          name: Shipwright-linux-${{ needs.plan.outputs.version }}
+          path: platform-artifacts/linux
+      - name: Verify and publish signed assets
+        run: bash scripts/publish-release.sh core
+  publish_stable:
+    needs: [plan, package_core, package_mac]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.channel == 'stable'
     runs-on: ubuntu-latest
+    concurrency:
+      group: shipwright-release-writer
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -144,41 +125,31 @@ jobs:
         with:
           pattern: Shipwright-*-${{ needs.plan.outputs.version }}
           path: platform-artifacts
-      - name: Assemble and verify one complete release
-        run: node scripts/assemble-release.mjs platform-artifacts release-output "${TAG#v}"
-      - name: Publish using a single writer
-        shell: bash
-        run: |
-          set -euo pipefail
-          # No matrix job writes to GitHub Releases or the shared manifest.
-          # One publisher owns the draft, and a rerun can resume only its exact commit.
-          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]')
-          existing_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null || true)
-          [[ -z "$existing_tag" || "$existing_tag" == "$GITHUB_SHA" ]] || { echo "Tag points to another commit"; exit 1; }
-          count=$(jq 'length' <<< "$matches")
-          [[ "$count" -le 1 ]] || { echo "Duplicate release drafts for $TAG; refusing to publish"; exit 1; }
-          if [[ "$count" == 0 ]]; then
-            flags=(--draft --target "$GITHUB_SHA" --title "Shipwright ${TAG#v} ($CHANNEL)" --notes-file release-output/notes.md)
-            if [[ "$CHANNEL" == nightly ]]; then flags+=(--prerelease --latest=false); fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
-          else
-            jq -e --arg sha "$GITHUB_SHA" '.[0].draft and .[0].target_commitish == $sha' <<< "$matches"
-          fi
-          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -sr --arg tag "$TAG" '[.[][] | select(.tag_name == $tag and .draft)] | if length==1 then .[0].id else error("Expected one draft") end')
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-output/notes.md
-          rm release-output/notes.md
-          gh release upload "$TAG" release-output/* --clobber --repo "$GITHUB_REPOSITORY"
-          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" > release-assets.json
-          node scripts/verify-release-assets.mjs release-output release-assets.json
-          if [[ "$CHANNEL" == stable ]]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
-          else
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
-            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
-            if ! gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release create nightly --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "Nightly updater feed" --notes "Current verified nightly updater manifest."
-            fi
-            gh release upload nightly release-output/latest.json --clobber --repo "$GITHUB_REPOSITORY"
-          fi
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
+      - name: Verify and publish signed assets
+        run: bash scripts/publish-release.sh full
+  attach_mac:
+    needs: [plan, publish_core, package_mac]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.channel == 'nightly'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: shipwright-release-writer
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      SHIPWRIGHT_UPDATE_PUBKEY: ${{ vars.SHIPWRIGHT_UPDATE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Shipwright-macos-${{ needs.plan.outputs.version }}
+          path: platform-artifacts
+      - name: Verify and publish signed assets
+        run: bash scripts/publish-release.sh attach

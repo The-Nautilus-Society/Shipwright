@@ -26,12 +26,25 @@ pub struct Clip {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct Crop { pub width: u32, pub height: u32, pub x: u32, pub y: u32 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default,rename_all="camelCase")]
+pub struct TrackMetadata {
+    pub video_language:String, pub audio_language:String,
+    pub video_title:String, pub hard_subtitle_language:String,
+    pub subtitle_languages:BTreeMap<String,String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct Project {
     pub version: u32, pub name: String, pub clips: Vec<Clip>,
     pub crf: u8, pub preset: String, pub crop: Option<Crop>,
+    #[serde(default = "default_muted")] pub preview_muted: bool,
+    #[serde(default)] pub tracks: TrackMetadata,
+    #[serde(default)] pub encoder: crate::encoders::EncoderSettings,
 }
+fn default_muted() -> bool { true }
+fn language_code(s:&str)->bool{s.len()==3&&s.bytes().all(|b|b.is_ascii_lowercase())}
+fn optional_language(s:&str)->bool{s.is_empty()||language_code(s)}
 #[derive(Clone, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct ExportJob { pub directory: String, pub args: Vec<String>, pub duration_ms: u64, pub languages: Vec<String> }
@@ -39,6 +52,11 @@ pub struct ExportJob { pub directory: String, pub args: Vec<String>, pub duratio
 impl Project {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 || self.crf > 51 || !["medium","slow","slower","fast"].contains(&self.preset.as_str()) { return Err("Unsupported project version or encoding configuration".into()); }
+        self.encoder.validate()?;
+        let t=&self.tracks;
+        if ![&t.video_language,&t.audio_language,&t.hard_subtitle_language].into_iter().all(|s|optional_language(s))
+            || t.subtitle_languages.iter().any(|(source,output)|!language_code(source)||!optional_language(output))
+            || t.video_title.len()>1024 || t.video_title.chars().any(char::is_control) {return Err("Use three-letter lowercase language codes and a plain video track title.".into())}
         for c in &self.clips {
             if !Path::new(&c.path).is_absolute() || !video_file(Path::new(&c.path)) || c.duration_ms == 0 || !(1..=100).contains(&c.repeats) { return Err(format!("Invalid duration or repeat count: {}", c.label)); }
             if c.subtitles.iter().any(|s| !Path::new(&s.path).is_absolute() || !Path::new(&s.path).extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) || !s.language.bytes().all(|b| b.is_ascii_lowercase()) || s.language.len()!=3) { return Err("Subtitle language must be a three-letter code".into()); }
@@ -281,8 +299,9 @@ pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
     let dir=folder.path();
     fs::write(dir.join("inputs.ffconcat"),concat).map_err(err)?;
     fs::write(dir.join("chapters.ffmetadata"),metadata).map_err(err)?;
-    let mut args=vec!["-n".into(),"-f".into(),"concat".into(),"-safe".into(),"0".into(),"-i".into(),"inputs.ffconcat".into(),"-f".into(),"ffmetadata".into(),"-i".into(),"chapters.ffmetadata".into()];
-    let languages:Vec<_>=all_cues.keys().cloned().collect();
+    let mut args=p.encoder.global_args();
+    args.extend(["-n".into(),"-f".into(),"concat".into(),"-safe".into(),"0".into(),"-i".into(),"inputs.ffconcat".into(),"-f".into(),"ffmetadata".into(),"-i".into(),"chapters.ffmetadata".into()]);
+    let source_languages:Vec<_>=all_cues.keys().cloned().collect();
     for (lang,cues) in all_cues {
         let mut srt=String::new();
         for (i,(a,b,txt)) in cues.into_iter().enumerate(){srt.push_str(&format!("{}\n{} --> {}\n{}\n\n",i+1,stamp(a),stamp(b),txt))}
@@ -291,9 +310,24 @@ pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
         args.extend(["-i".into(),filename]);
     }
     args.extend(["-map".into(),"0:v:0".into(),"-map".into(),"0:a:0?".into(),"-map_metadata".into(),"1".into(),"-map_chapters".into(),"1".into()]);
-    for (i,lang) in languages.iter().enumerate() {args.extend(["-map".into(),format!("{}:s:0",i+2),format!("-metadata:s:s:{i}"),format!("language={lang}")]);}
+    let t=&p.tracks;
+    if !t.video_language.is_empty(){args.extend(["-metadata:s:v:0".into(),format!("language={}",t.video_language)])}
+    if p.clips[0].streams.iter().any(|s|s.codec_type=="audio")&&!t.audio_language.is_empty(){args.extend(["-metadata:s:a:0".into(),format!("language={}",t.audio_language)])}
+    let mut video_title=t.video_title.clone();
+    if !t.hard_subtitle_language.is_empty(){
+        if !video_title.is_empty(){video_title.push_str(" · ");}
+        video_title.push_str(&format!("Hardcoded subtitles ({})",t.hard_subtitle_language));
+    }
+    if !video_title.is_empty(){args.extend(["-metadata:s:v:0".into(),format!("title={video_title}"),"-metadata:s:v:0".into(),format!("handler_name={video_title}")])}
+    let mut languages=Vec::new();
+    for (i,source) in source_languages.iter().enumerate() {
+        let lang=t.subtitle_languages.get(source).filter(|s|!s.is_empty()).unwrap_or(source);
+        args.extend(["-map".into(),format!("{}:s:0",i+2),format!("-metadata:s:s:{i}"),format!("language={lang}")]);
+        languages.push(lang.clone());
+    }
     let filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps=60",c.width,c.height,c.x,c.y)} else {"fps=60".into()};
-    args.extend(["-vf".into(),filter,"-c:v".into(),"libx265".into(),"-pix_fmt".into(),"yuv420p10le".into(),"-preset".into(),p.preset.clone(),"-crf".into(),p.crf.to_string(),"-tag:v".into(),"hvc1".into(),"-c:a".into(),"aac".into(),"-b:a".into(),"192k".into(),"-c:s".into(),"mov_text".into(),"-movflags".into(),"+faststart".into(),"output.mp4".into()]);
+    args.extend(p.encoder.video_args(filter,p.crf,&p.preset));
+    args.extend(["-tag:v".into(),"hvc1".into(),"-c:a".into(),"aac".into(),"-b:a".into(),"192k".into(),"-c:s".into(),"mov_text".into(),"-movflags".into(),"+faststart".into(),"output.mp4".into()]);
     fs::write(dir.join("ffmpeg-args.json"),serde_json::to_vec_pretty(&args).map_err(err)?).map_err(err)?;
     fs::write(dir.join("run.ps1"),"param([string]$FFmpeg='ffmpeg')\nPush-Location -LiteralPath $PSScriptRoot\ntry { $encodeArgs = Get-Content -Raw -LiteralPath 'ffmpeg-args.json' | ConvertFrom-Json; & $FFmpeg @encodeArgs; if ($LASTEXITCODE -ne 0) { throw ('FFmpeg failed: '+$LASTEXITCODE) } } finally { Pop-Location }\n").map_err(err)?;
     let dir=folder.keep();
@@ -303,16 +337,41 @@ pub fn export(p:&Project, directory:&Path, ffprobe:&str)->Result<ExportJob>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn preview_mute_round_trip() {
+        let mut legacy=serde_json::json!({"version":1,"name":"legacy","clips":[],"crf":20,"preset":"slow","crop":null});
+        let project:Project=serde_json::from_value(legacy.clone()).unwrap();
+        assert!(project.preview_muted);assert!(project.tracks.video_language.is_empty());assert!(project.tracks.subtitle_languages.is_empty());
+        legacy["previewMuted"]=serde_json::json!(false);
+        let project:Project=serde_json::from_value(legacy).unwrap();
+        assert!(!project.preview_muted);
+        let roundtrip:Project=serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        assert!(!roundtrip.preview_muted);
+    }
     #[test] fn subtitle_names(){ assert_eq!(subtitle_key(Path::new("A03sub1.mp4.eng.srt")),("a03sub1".into(),"eng".into())); assert_eq!(subtitle_key(Path::new("A03sub1_4K_60FPS_SDR.chn.srt")),("a03sub1".into(),"zho".into())); }
+    #[test]
+    fn older_projects_use_cpu_and_preserve_encoder_profiles() {
+        let original=r#"{"version":1,"name":"Old project","clips":[],"crf":18,"preset":"slow","crop":null}"#;
+        let mut p:Project=serde_json::from_str(original).unwrap();
+        assert_eq!(p.encoder.selected,crate::encoders::Encoder::Cpu);
+        assert_eq!(p.crf,18);assert!(p.preview_muted);assert!(p.tracks.audio_language.is_empty());p.preview_muted=false;p.tracks.audio_language="jpn".into();
+        p.encoder.selected=crate::encoders::Encoder::Nvenc;
+        p.encoder.nvenc.quality=24;
+        p.encoder.qsv.preset="medium".into();
+        let round:Project=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(round.encoder,p.encoder);
+        assert_eq!(round.crf,18);assert!(!round.preview_muted);assert_eq!(round.tracks.audio_language,"jpn");
+        round.validate().unwrap();
+    }
     #[test] fn timing(){let cues=parse_srt("1\r\n00:00:00,500 --> 00:00:01,250\r\nTest\r\n",2000).unwrap(); assert_eq!(cues,vec![(500,1250,"Test".into())]); assert_eq!(stamp(2500),"00:00:02,500"); assert!(parse_srt("1\n00:00:00,500 --> 00:00:02,250\nTest",2000).is_err());}
     #[test]
     fn synthetic_export_round_trip() {
         if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err() { return; }
         let tmp=tempfile::tempdir().unwrap();
         let src=tmp.path().join("clip.mp4");
-        let generated=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=c=blue:s=64x64:r=60:d=1","-c:v","libx264","-pix_fmt","yuv420p"]).arg(&src).output().unwrap();
+        let generated=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=c=blue:s=64x64:r=60:d=1","-f","lavfi","-i","sine=frequency=440:duration=1","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-shortest"]).arg(&src).output().unwrap();
         assert!(generated.status.success(),"{}",String::from_utf8_lossy(&generated.stderr));
         fs::write(tmp.path().join("clip.eng.srt"),"1\n00:00:00,200 --> 00:00:00,700\nSynthetic caption\n").unwrap();
+        fs::write(tmp.path().join("clip.zho.srt"),"1\n00:00:00,300 --> 00:00:00,800\nSecond caption\n").unwrap();
         let mut clips=import_dir(tmp.path(),"ffprobe").unwrap().clips;
         let second=tmp.path().join("second.mp4");fs::copy(&src,&second).unwrap();
         let bad=tmp.path().join("bad.mp4");fs::write(&bad,"not media").unwrap();
@@ -320,13 +379,25 @@ mod tests {
         assert_eq!(report.clips.len(),2);assert_eq!(report.errors.len(),1);
         assert_eq!(import_files(vec![second], "ffprobe").unwrap().clips.len(),1);
         assert_eq!(clips.len(),1); clips[0].repeats=2;
-        let p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None};
+        let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        p.tracks.video_language="und".into();p.tracks.audio_language="jpn".into();p.tracks.hard_subtitle_language="eng".into();p.tracks.video_title="Synthetic video".into();
+        p.tracks.subtitle_languages.insert("eng".into(),"fra".into());
+        p.tracks.subtitle_languages.insert("zho".into(),"eng".into());
         let job=export(&p,tmp.path(),"ffprobe").unwrap();
         let subtitles=fs::read_to_string(Path::new(&job.directory).join("subtitles-eng.srt")).unwrap();
         assert!(subtitles.contains("00:00:01,200 --> 00:00:01,700"));
         assert_eq!(job.duration_ms,2000);
+        assert_eq!(job.languages,vec!["fra".to_owned(),"eng".to_owned()]);
+        let has_pair=|args:&[String],flag:&str,value:&str|args.windows(2).any(|w|w[0]==flag&&w[1]==value);
+        assert!(has_pair(&job.args,"-c:v","libx265")&&has_pair(&job.args,"-crf","20"));
+        assert!(has_pair(&job.args,"-metadata:s:a:0","language=jpn")&&has_pair(&job.args,"-metadata:s:s:0","language=fra")&&has_pair(&job.args,"-metadata:s:s:1","language=eng"));
+        assert!(has_pair(&job.args,"-metadata:s:v:0","handler_name=Synthetic video · Hardcoded subtitles (eng)"));
+        let roundtrip:Project=serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(roundtrip.tracks.audio_language,"jpn");
+        assert_eq!(roundtrip.tracks.subtitle_languages.get("eng").map(String::as_str),Some("fra"));
         let runner=crate::encoding::Runner::default();
-        runner.remember(job.clone()).unwrap();
+        runner.remember(job.clone(),"ffmpeg","ffprobe").unwrap();
+        assert!(runner.start("changed-ffmpeg","ffprobe").is_err());
         runner.start("ffmpeg","ffprobe").unwrap();
         for _ in 0..120 {
             if !["running","cancelling","verifying"].contains(&runner.status().unwrap().state.as_str()) {break;}
@@ -338,7 +409,15 @@ mod tests {
         let (duration,streams)=probe(&result,"ffprobe").unwrap();
         assert!((1900..=2100).contains(&duration));
         assert!(streams.iter().any(|s|s.codec_name=="hevc"));
-        assert!(streams.iter().any(|s|s.codec_name=="mov_text"));
+        assert_eq!(streams.iter().filter(|s|s.codec_name=="mov_text").count(),2);
+        let meta=Command::new("ffprobe").args(["-v","error","-show_entries","stream=codec_type:stream_tags=language,handler_name","-of","json"]).arg(&result).output().unwrap();
+        assert!(meta.status.success());
+        let meta:serde_json::Value=serde_json::from_slice(&meta.stdout).unwrap();
+        let tracks=meta["streams"].as_array().unwrap();
+        assert!(tracks.iter().any(|s|s["codec_type"]=="video"&&s["tags"]["handler_name"]=="Synthetic video · Hardcoded subtitles (eng)"));
+        assert!(tracks.iter().any(|s|s["codec_type"]=="audio"&&s["tags"]["language"]=="jpn"));
+        assert!(tracks.iter().any(|s|s["codec_type"]=="subtitle"&&s["tags"]["language"]=="fra"));
+        assert!(tracks.iter().any(|s|s["codec_type"]=="subtitle"&&s["tags"]["language"]=="eng"));
     }
 
 }
