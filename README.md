@@ -18,3 +18,7 @@ A local-first desktop tool for arranging existing media clips into an archival v
 Rust + Tauri desktop shell and a lightweight timeline UI; FFmpeg/ffprobe perform media operations. Keep all source media, project files, temporary render products and credentials on the user's computer. Repository fixtures contain only generated non-personal test content.
 
 Status: initial development, not yet a packaged release.
+
+## License
+
+Copyright (C) 2026 CuddleBear. Shipwright is licensed under the GNU General Public License, version 3 only ([GPL-3.0-only](LICENSE)). See [third-party notices](THIRD_PARTY_NOTICES.md). Nightly builds are developed separately on `feature/testing`; no Stable release has been published yet.
