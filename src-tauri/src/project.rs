@@ -34,12 +34,49 @@ impl Clip {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct Crop { pub width: u32, pub height: u32, pub x: u32, pub y: u32 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default,rename_all="camelCase")]
+pub struct SubtitleBurnIn {
+    pub language: String, pub font_family: String, pub font_size: u8, pub color: String,
+}
+impl Default for SubtitleBurnIn {
+    fn default()->Self { Self { language: String::new(), font_family:"Arial".into(), font_size:20, color:"#ffffff".into() } }
+}
+impl SubtitleBurnIn {
+    fn validate(&self)->Result<()> {
+        if !optional_language(&self.language) {return Err("Select an existing three-letter source subtitle language for burn-in.".into())}
+        // Only allow simple font family names; filter delimiters and escaping are never supplied by users.
+        if self.font_family.trim()!=self.font_family || self.font_family.is_empty() || self.font_family.len()>80 ||
+            !self.font_family.bytes().all(|b|b.is_ascii_alphanumeric()||b" -_.".contains(&b)) ||
+            !(10..=64).contains(&self.font_size) || self.color.len()!=7 || !self.color.starts_with('#') ||
+            !self.color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit) {
+            return Err("Burn-in requires a simple font family name (letters, numbers, spaces, hyphen, underscore or period), size 10–64, and #RRGGBB color.".into())
+        }
+        Ok(())
+    }
+    fn filter(&self)->Result<String> {
+        self.validate()?;
+        let color=&self.color;
+        Ok(format!("subtitles=subtitles-{}.srt:force_style='FontName={},FontSize={},PrimaryColour=&H00{}{}{},OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=14'",
+            self.language,self.font_family,self.font_size,&color[5..7],&color[3..5],&color[1..3]))
+    }
+}
+fn require_subtitle_filter(ffmpeg:&str)->Result<()> {
+    let output=crate::media::command(ffmpeg).args(["-hide_banner","-h","filter=subtitles"]).output()
+        .map_err(|e|format!("Could not check FFmpeg subtitle burn-in support: {e}"))?;
+    let help=format!("{}{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+    if !output.status.success()||!help.contains("Filter subtitles")||!help.contains("force_style") {
+        return Err("The configured FFmpeg has no libass subtitles filter. Select an FFmpeg build with libass support in Settings, or disable subtitle burn-in.".into())
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default,rename_all="camelCase")]
 pub struct TrackMetadata {
     pub video_language:String, pub audio_language:String,
     pub video_title:String, pub hard_subtitle_language:String,
     pub subtitle_languages:BTreeMap<String,String>,
+    pub burn_in:SubtitleBurnIn,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -62,6 +99,7 @@ impl Project {
         if self.version != 1 || self.crf > 51 || !["medium","slow","slower","fast"].contains(&self.preset.as_str()) { return Err("Unsupported project version or encoding configuration".into()); }
         self.encoder.validate()?;
         let t=&self.tracks;
+        t.burn_in.validate()?;
         if ![&t.video_language,&t.audio_language,&t.hard_subtitle_language].into_iter().all(|s|optional_language(s))
             || t.subtitle_languages.iter().any(|(source,output)|!language_code(source)||!optional_language(output))
             || t.video_title.len()>1024 || t.video_title.chars().any(char::is_control) {return Err("Use three-letter lowercase language codes and a plain video track title.".into())}
@@ -368,6 +406,12 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         }
         if clip.chapter { metadata.push_str(&format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={cursor}\ntitle={}\n",metadata_value(&clip.label))); }
     }
+    let burn=&p.tracks.burn_in;
+    let burning=!burn.language.is_empty();
+    if burning {
+        if !all_cues.contains_key(&burn.language) {return Err(format!("No retained subtitle cues for burn-in language {}. Select another language or disable burn-in.",burn.language))}
+        require_subtitle_filter(ffmpeg)?;
+    }
     // Create a fresh job folder. Existing output files and source footage are never overwritten.
     let folder=tempfile::Builder::new().prefix("shipwright-job-").tempdir_in(directory).map_err(err)?;
     let dir=folder.path();
@@ -394,8 +438,10 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         for (i,(a,b,txt)) in cues.iter().enumerate(){srt.push_str(&format!("{}\n{} --> {}\n{}\n\n",i+1,stamp(*a),stamp(*b),txt))}
         let filename=format!("subtitles-{lang}.srt");
         fs::write(dir.join(&filename),srt).map_err(err)?;
-        args.extend(["-i".into(),filename]);
+        if lang!=&burn.language {args.extend(["-i".into(),filename]);}
     }
+    // Do not mux the burned language twice; remaining languages remain selectable.
+    source_languages.retain(|source|source!=&burn.language);
     if trimmed {
         args.extend([crate::encoders::filter_graph_file_option(ffmpeg)?.into(),"trim.ffgraph".into(),"-map".into(),"[outv]".into()]);
         if audio.is_some(){args.extend(["-map".into(),"[outa]".into()]);}
@@ -414,17 +460,22 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         if !video_title.is_empty(){video_title.push_str(" · ");}
         video_title.push_str(&format!("Hardcoded subtitles ({})",t.hard_subtitle_language));
     }
+    if burning {
+        if !video_title.is_empty(){video_title.push_str(" · ");}
+        video_title.push_str(&format!("Burned subtitles ({})",subtitle_language(t,&burn.language)));
+    }
     if !video_title.is_empty(){args.extend(["-metadata:s:v:0".into(),format!("title={video_title}"),"-metadata:s:v:0".into(),format!("handler_name={video_title}")])}
     let mut languages=Vec::new();
     let audio_language=if t.audio_language.is_empty(){first_audio_language.as_deref().unwrap_or("")}else{&t.audio_language};
     let japanese_audio=audio.is_some()&&(audio_language.eq_ignore_ascii_case("jpn")||audio_language.eq_ignore_ascii_case("ja"));
     for (i,source) in source_languages.iter().enumerate() {
         let lang=subtitle_language(t,source);
-        let disposition=if i==0&&lang=="eng"&&japanese_audio{"default"}else{"0"};
+        let disposition=if !burning&&i==0&&lang=="eng"&&japanese_audio{"default"}else{"0"};
         args.extend(["-map".into(),format!("{}:s:0",i+metadata_index+1),format!("-metadata:s:s:{i}"),format!("language={lang}"),format!("-disposition:s:{i}"),disposition.into()]);
         languages.push(lang.to_owned());
     }
-    let filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps=60",c.width,c.height,c.x,c.y)} else {"fps=60".into()};
+    let mut filter=if let Some(c)=&p.crop {format!("crop={}:{}:{}:{},fps=60",c.width,c.height,c.x,c.y)} else {"fps=60".into()};
+    if burning {filter.push(',');filter.push_str(&burn.filter()?);}
     let mut video_args=p.encoder.video_args(filter,p.crf,&p.preset);
     if trimmed {
         for i in 0..inputs.len(){graph.push_str(&format!("[v{i}]"));}
@@ -451,6 +502,40 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn burn_in_real_export(){
+        if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err(){return}
+        let tmp=tempfile::tempdir().unwrap();
+        let input=tmp.path().join("burn.mp4");
+        let made=Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","color=black:s=320x180:r=60:d=1","-c:v","libx264","-pix_fmt","yuv420p"]).arg(&input).output().unwrap();
+        assert!(made.status.success(),"{}",String::from_utf8_lossy(&made.stderr));
+        fs::write(tmp.path().join("burn.eng.srt"),"1\n00:00:00,250 --> 00:00:00,750\nTEST\n").unwrap();
+        fs::write(tmp.path().join("burn.zho.srt"),"1\n00:00:00,250 --> 00:00:00,750\nOther language\n").unwrap();
+        let clips=import_dir(tmp.path(),"ffprobe").unwrap().clips;
+        let mut p=Project{version:1,name:"Burn".into(),clips,crf:20,preset:"fast".into(),crop:Some(Crop{width:300,height:160,x:10,y:10}),preview_muted:true,tracks:Default::default(),encoder:Default::default()};
+        p.clips[0].repeats=2;
+        p.tracks.burn_in=SubtitleBurnIn{language:"eng".into(),font_family:"Arial".into(),font_size:32,color:"#ffffff".into()};
+        assert!(export(&p,tmp.path(),"shipwright-missing-burn-in-ffmpeg","ffprobe").err().unwrap().contains("subtitle burn-in support"));
+        for trimmed in [false,true]{
+            if trimmed{p.clips[0].trim_start_ms=200;p.clips[0].trim_end_ms=Some(800);}
+            let job=export(&p,tmp.path(),"ffmpeg","ffprobe").unwrap();
+            assert_eq!(job.languages,vec!["zho".to_owned()]);
+            let dir=Path::new(&job.directory);
+            let render=Command::new("ffmpeg").current_dir(dir).args(["-v","error","-nostdin"]).args(&job.args).output().unwrap();
+            assert!(render.status.success(),"{}",String::from_utf8_lossy(&render.stderr));
+            let path=dir.join("output.mp4");
+            let (_,streams)=probe(&path,"ffprobe").unwrap();
+            assert_eq!(streams.iter().filter(|s|s.codec_type=="subtitle").count(),1);
+            let frame=|at:&str| {
+                let out=Command::new("ffmpeg").args(["-v","error","-ss",at,"-i"]).arg(&path).args(["-map","0:v:0","-frames:v","1","-f","rawvideo","-pix_fmt","gray","pipe:1"]).output().unwrap();
+                assert!(out.status.success()&&!out.stdout.is_empty());
+                out.stdout.into_iter().filter(|v|*v>160).count()
+            };
+            assert!(frame(if trimmed{"0.2"}else{"0.4"})>30);
+            assert!(frame(if trimmed{"0.8"}else{"1.4"})>30);
+            assert_eq!(frame("0.0"),0);
+            assert_eq!(fs::read_to_string(tmp.path().join("burn.eng.srt")).unwrap(),"1\n00:00:00,250 --> 00:00:00,750\nTEST\n");
+        }
+    }
     #[test] fn preview_mute_round_trip() {
         let mut legacy=serde_json::json!({"version":1,"name":"legacy","clips":[],"crf":20,"preset":"slow","crop":null});
         let project:Project=serde_json::from_value(legacy.clone()).unwrap();
@@ -460,6 +545,14 @@ mod tests {
         assert!(!project.preview_muted);
         let roundtrip:Project=serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
         assert!(!roundtrip.preview_muted);
+    }
+    #[test] fn burn_in_defaults_and_filter_validation(){
+        let t:TrackMetadata=serde_json::from_str("{}").unwrap();assert!(t.burn_in.language.is_empty());
+        let mut burn=SubtitleBurnIn{language:"eng".into(),font_family:"DejaVu Sans".into(),font_size:24,color:"#12a4f0".into()};
+        let filter=burn.filter().unwrap();assert!(filter.contains("subtitles-eng.srt")&&filter.contains("FontName=DejaVu Sans,FontSize=24")&&filter.contains("PrimaryColour=&H00f0a412"));
+        burn.font_family="Arial',null".into();assert!(burn.filter().is_err());
+        burn.font_family="Arial".into();burn.color="#ffffff:".into();assert!(burn.filter().is_err());
+        burn.color="#ffffff".into();burn.font_size=65;assert!(burn.filter().is_err());
     }
     #[test] fn subtitle_names(){ assert_eq!(subtitle_key(Path::new("A03sub1.mp4.eng.srt")),("a03sub1".into(),"eng".into())); assert_eq!(subtitle_key(Path::new("A03sub1_4K_60FPS_SDR.chn.srt")),("a03sub1".into(),"zho".into())); }
     #[test] fn preview_subtitles_use_source_timing_and_same_parser(){

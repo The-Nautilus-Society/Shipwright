@@ -22,16 +22,19 @@ let browser,server,page;
  page=await browser.newPage({viewport:{width:1360,height:920}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{
   const mk=(n,langs)=>({path:'/scene_loop'+(n===1?'A':'B')+'.webm',label:'Synthetic '+n,durationMs:3000,trimStartMs:500,trimEndMs:2500,repeats:2,chapter:true,streams:[{codecType:'video',codecName:'vp9',width:640,height:360,rFrameRate:'30/1',pixFmt:'yuv420p'}],subtitles:langs.map(l=>({path:'/clip'+n+'.'+l+'.srt',language:l})),warnings:[]});
-  const clips=[mk(1,['zho','eng']),mk(2,['zho'])];let seq=0;
+  const clips=[mk(1,['zho','eng']),mk(2,['zho'])];let seq=0,jobPoll=0;
   window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},transformCallback:()=>++seq,unregisterCallback:()=>{},convertFileSrc:p=>p.replace('/scene_loopA.webm','/clip1.webm').replace('/scene_loopB.webm','/clip2.webm'),
   invoke:async(cmd,args)=>{
-    if(cmd.includes('plugin:dialog|open'))return ['/clip1.webm','/clip2.webm'];
+    if(cmd.includes('plugin:dialog|open'))return args?.options?.directory?'/synthetic-job':['/clip1.webm','/clip2.webm'];
     if(cmd.includes('plugin:dialog|message'))return 'Yes';
     if(cmd==='check_tools')return {ffmpeg:'ffmpeg',ffprobe:'ffprobe',ffmpegOk:true,ffprobeOk:true,canDownload:false};
     if(cmd==='import_clips')return {clips,sourceDirectory:'/synthetic',unmatchedSubtitles:[],errors:[]};
     if(cmd==='preview_subtitles'){await new Promise(r=>setTimeout(r,args.path.includes('eng')?75:10));if(args.durationMs!==3000||args.trimStartMs!==500||args.trimEndMs!==2500)throw Error('wrong source trim range');return [[500,1500,args.path.includes('.eng.')?'English synthetic cue':'Chinese synthetic cue'],[2000,2500,'End caption']]}
     if(cmd==='clip_proxy'||cmd==='clip_thumbnail')return '/clip1.webm';
-    if(cmd==='detect_encoders'||cmd==='list_projects')return [];
+    if(cmd==='detect_encoders')return [{encoder:'cpu',available:true}];if(cmd==='list_projects')return [];
+    if(cmd==='export_job')return {directory:'/synthetic-job',args:[],durationMs:4000,languages:['eng','zho']};
+    if(cmd==='start_encode'){jobPoll=0;return null}
+    if(cmd==='encode_status')return jobPoll++<2?{state:'running',encodedMs:1000,totalMs:4000,directory:'/synthetic-job',message:'Encoding synthetic fixture',elapsedMs:4000,etaMs:12000,outputBytes:2*1024**2,projectedBytes:8*1024**2}:{state:'complete',encodedMs:4000,totalMs:4000,directory:'/synthetic-job',message:'Complete',elapsedMs:15000,etaMs:null,outputBytes:7*1024**2,projectedBytes:null};
     if(cmd==='release_channel')return 'nightly';if(cmd.includes('plugin:app|version'))return '0.1.12';
     if(cmd==='project_directory')return '/synthetic';if(cmd==='portable_update_result')return null;
     if(cmd==='signing_enabled'||cmd==='portable_mode'||cmd==='portable_update_supported')return false;
@@ -43,6 +46,24 @@ let browser,server,page;
  const video=page.locator('#video'),caption=page.locator('#previewCaption');const seek=async t=>{await video.evaluate((v,t)=>{v.currentTime=t},t);await page.waitForFunction(t=>{const v=document.querySelector('#video');return v.readyState>=2&&!v.seeking&&Math.abs(v.currentTime-t)<.06},t)};
  const waitCaption=async text=>{await page.waitForFunction(t=>!document.querySelector('#previewCaption').hidden&&document.querySelector('#previewCaption').textContent===t,text);assert.equal(await caption.textContent(),text)};
  await seek(.7);await waitCaption('English synthetic cue');
+ await page.locator('#encodeSettings').click();
+ const burnLanguage=page.getByRole('combobox',{name:'Burn-in subtitle language'});
+ assert.equal(await burnLanguage.inputValue(),'');
+ await burnLanguage.selectOption('eng');
+ const font=page.locator('input[aria-label="Subtitle font family"]');
+ await font.fill('DejaVu Sans');await font.press('Tab');
+ const size=page.getByRole('spinbutton',{name:'Subtitle font size'});
+ await size.fill('32');await size.press('Tab');
+ await page.locator('input[aria-label="Subtitle text color"]').evaluate(el=>{el.value='#ffcc33';el.dispatchEvent(new Event('change',{bubbles:true}))});
+ await page.locator('#closeEncode').click();
+ await waitCaption('English synthetic cue');
+ assert.equal(await caption.evaluate(el=>getComputedStyle(el).color),'rgb(255, 204, 51)');
+ assert.match(await caption.evaluate(el=>getComputedStyle(el).fontFamily),/DejaVu Sans/);
+ assert.equal(await caption.evaluate(el=>el.classList.contains('burnedPreview')),true);
+ await page.locator('#encodeSettings').click();await burnLanguage.selectOption('');await page.locator('#closeEncode').click();
+ assert.equal(await caption.evaluate(el=>el.classList.contains('burnedPreview')),false);
+ console.log('PASS: optional burn-in language, style controls, matching preview and disabled state');
+
  await page.locator('#fullscreenPreview').click();await page.waitForFunction(()=>document.fullscreenElement?.id==='previewStage');await waitCaption('English synthetic cue');
  await page.locator('#exitFullscreen').click();await page.waitForFunction(()=>!document.fullscreenElement);
  if(process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT)await page.screenshot({path:process.env.SHIPWRIGHT_PREVIEW_SCREENSHOT});
@@ -67,6 +88,13 @@ let browser,server,page;
  assert.deepEqual(await names(),['Synthetic 1','Synthetic 2','Synthetic 2']);
  await page.locator('#resetLoops').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===2);
  assert.deepEqual(await names(),['Synthetic 1','Synthetic 2']);assert.equal(await page.locator('#resetLoops').isDisabled(),true);
+ await page.locator('#export').click();await page.waitForFunction(()=>!document.querySelector('#encode').disabled);
+ await page.locator('#encode').click();await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Estimated final size: ~8.0 MiB'));
+ assert.match(await page.locator('#status').textContent(),/Elapsed 00:00:04 · ETA ~00:00:12/);
+ assert.match(await page.locator('#status').textContent(),/Written: 2.0 MiB/);
+ await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Final output: 7.0 MiB'));
+ assert.doesNotMatch(await page.locator('#status').textContent(),/Estimated final size/);
+ console.log('PASS: live encode elapsed/ETA, written/projected size and final measured size UI.');
  await page.locator('#selectVisible').click();assert.equal(await page.locator('#selectionCount').textContent(),'2 selected');
  await page.locator('#removeSelected').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===0);
  assert.deepEqual(errors,[]);console.log('PASS: built UI subtitle rendering, English default, language switch, Off, missing clip, trimmed repeat seek, inactive cues cleared.');

@@ -16,13 +16,15 @@ type Subtitle = {path:string;language:string} & MediaIdentity;
 type Stream = {codecType:string;codecName:string;width?:number;height?:number;rFrameRate?:string;pixFmt?:string};
 type Clip = {path:string;label:string;durationMs:number;trimStartMs?:number;trimEndMs?:number|null;repeats:number;groupRepeatCopy?:boolean;chapter:boolean;streams:Stream[];subtitles:Subtitle[];warnings:string[]} & MediaIdentity;
 type Crop = {width:number;height:number;x:number;y:number};
-type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>};
+type SubtitleBurnIn={language:string;fontFamily:string;fontSize:number;color:string};
+type TrackMetadata = {videoLanguage:string;audioLanguage:string;videoTitle:string;hardSubtitleLanguage:string;subtitleLanguages:Record<string,string>;burnIn:SubtitleBurnIn};
 type Project = {version:number;name:string;clips:Clip[];crf:number;preset:string;crop:Crop|null;previewMuted:boolean;tracks:TrackMetadata;encoder:EncoderSettings};
 type ExportJob = {directory:string;args:string[];durationMs:number;languages:string[]};
 type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:string[];errors:string[]};
 type ToolStatus = {ffmpeg:string;ffprobe:string;ffmpegOk:boolean;ffprobeOk:boolean;canDownload:boolean};
-type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string};
-const freshTracks=():TrackMetadata=>({videoLanguage:"",audioLanguage:"",videoTitle:"",hardSubtitleLanguage:"",subtitleLanguages:{}});
+type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string;elapsedMs:number;etaMs:number|null;outputBytes:number|null;projectedBytes:number|null};
+const freshBurnIn=():SubtitleBurnIn=>({language:"",fontFamily:"Arial",fontSize:20,color:"#ffffff"});
+const freshTracks=():TrackMetadata=>({videoLanguage:"",audioLanguage:"",videoTitle:"",hardSubtitleLanguage:"",subtitleLanguages:{},burnIn:freshBurnIn()});
 const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null,previewMuted:true,tracks:freshTracks(),encoder:freshEncoder()});
 let savedProjects:string[]=[];
 let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
@@ -75,6 +77,20 @@ let previewLanguage="eng",previewCues:SubtitleCue[]=[],visibleCueKey="",subtitle
 const languageNames=new Intl.DisplayNames(["en"],{type:"language"});
 function subtitleLabel(code:string){return /^[a-z]{3}$/.test(code)?`${languageNames.of(code)??code} (${code})`:code||"Unknown"}
 function subtitleStatus(message:string,error=false){const el=$("previewSubtitleStatus");el.textContent=message;el.hidden=!message;el.classList.toggle("error",error)}
+function syncBurnPreviewStyle(){
+ const el=$("previewCaption"),b=project.tracks.burnIn,v=video(),stage=$("previewStage");
+ const styled=!!b.language&&previewLanguage===b.language;
+ el.classList.toggle("burnedPreview",styled);
+ if(!styled){el.style.removeProperty("font-family");el.style.removeProperty("font-size");el.style.removeProperty("color");el.style.removeProperty("--burn-outline");el.style.removeProperty("bottom");return}
+ // SRT libass uses a 288-unit script height. The browser preview estimates that scale within the displayed video.
+ const width=v.videoWidth||stage.clientWidth,height=v.videoHeight||stage.clientHeight;
+ const shown=Math.min(stage.clientHeight,stage.clientWidth*height/Math.max(1,width));
+ const scale=shown/288;
+ el.style.fontFamily='"'+b.fontFamily+'", sans-serif';
+ el.style.fontSize=Math.max(1,b.fontSize*scale)+"px";
+ el.style.color=b.color;el.style.setProperty("--burn-outline",Math.max(.5,2*scale)+"px");
+ el.style.bottom=((stage.clientHeight-shown)/2+14*scale)+"px";
+}
 function renderPreviewCue(){
  const v=video(),ms=v.currentTime*1000,active:number[]=[];
  // ponytail: only scan the one currently displayed SRT, never the entire project.
@@ -94,7 +110,7 @@ function syncPreviewSubtitles(){
  const languages=[...new Set(project.clips.flatMap(c=>c.subtitles.map(s=>s.language)).filter(code=>/^[a-z]{3}$/.test(code)))].sort((a,b)=>a==="eng"?-1:b==="eng"?1:a.localeCompare(b));
  const optionsKey=languages.join(",");
  if(select.dataset.languages!==optionsKey){select.dataset.languages=optionsKey;select.replaceChildren(new Option("Off","off"),...languages.map(code=>new Option(subtitleLabel(code),code)))}
- select.value=languages.includes(previewLanguage)?previewLanguage:"off";select.disabled=!c||!languages.length;
+ select.value=languages.includes(previewLanguage)?previewLanguage:"off";select.disabled=!c||!languages.length;syncBurnPreviewStyle();
  const matches=c&&select.value!=="off"?c.subtitles.filter(s=>s.language===select.value):[];
  const key=JSON.stringify([c?.path,select.value,matches.map(s=>s.path),c?.durationMs,c&&trimStart(c),c&&trimEnd(c)]);
  if(key===subtitleKey)return;
@@ -337,7 +353,7 @@ function refreshRecent(){
 }
 async function refreshSavedProjects(){savedProjects=await invoke<string[]>("list_projects");refreshRecent()}
 function remember(path:string){localStorage.setItem("recent",JSON.stringify([path,...recent().filter(p=>p!==path)].slice(0,15)));refreshRecent();}
-function syncFields(){project.encoder??=freshEncoder();project.tracks={...freshTracks(),...project.tracks};project.previewMuted=project.previewMuted!==false;syncMute();$<HTMLInputElement>("name").value=project.name;renderEncoderSettings();setCropFields(project.crop);}
+function syncFields(){project.encoder??=freshEncoder();project.tracks={...freshTracks(),...project.tracks,burnIn:{...freshBurnIn(),...project.tracks?.burnIn}};project.previewMuted=project.previewMuted!==false;syncMute();$<HTMLInputElement>("name").value=project.name;renderEncoderSettings();setCropFields(project.crop);}
 function setCropFields(c:Crop|null){for(const [id,key] of [["cw","width"],["ch","height"],["cx","x"],["cy","y"]] as const)$<HTMLInputElement>(id).value=c?String(c[key]):key==="width"||key==="height"?"":"0"}
 async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  if(!path){const safe=project.name.replace(/[<>:"/\\|?*]/g,"_")||"project";const sep=projectsDir.includes("\\")?"\\":"/";const p=await save({defaultPath:(projectsDir?projectsDir+sep:"")+safe+".shipwright.json",filters:[{name:"Shipwright project",extensions:["json"]}]});if(!p)return false;path=p.endsWith(".shipwright.json")?p:p+".shipwright.json"}
@@ -537,7 +553,20 @@ $("export").onclick=()=>void run(async()=>{
 });
 $("encode").onclick=()=>void run(async()=>{if(!exported||activeJob||updating)return;if(!await ask(`Start the HEVC encode with ${encoderControls[project.encoder.selected].label}? FFmpeg may use substantial CPU, GPU and disk resources.`))return;if(!exported||activeJob||updating)return;await invoke("start_encode",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});exported=false;activeJob=true;$<HTMLButtonElement>("encode").disabled=true;$("cancel").hidden=false;$("encodeProgress").hidden=false;pollJob()});
 $("cancel").onclick=()=>void run(async()=>{if(await ask("Cancel this encode? The partial output will be kept for review."))await invoke("cancel_encode")});
-async function pollJob(){try{const s=await invoke<JobStatus>("encode_status");$<HTMLProgressElement>("encodeProgress").value=s.totalMs?Math.round(s.encodedMs*100/s.totalMs):0;status(`${s.state} · ${fmt(s.encodedMs)}/${fmt(s.totalMs)}\n${s.message}\n${s.directory}`);activeJob=["running","cancelling","verifying"].includes(s.state);$("cancel").hidden=s.state!=="running";if(activeJob)setTimeout(pollJob,750)}catch(e){status(e);setTimeout(pollJob,2000)}}
+function encodeSize(bytes:number|null){
+ if(bytes==null)return "—";
+ const units=["B","KiB","MiB","GiB","TiB"],unit=Math.min(units.length-1,Math.floor(Math.log(Math.max(1,bytes))/Math.log(1024)));
+ return `${(bytes/1024**unit).toFixed(unit?1:0)} ${units[unit]}`;
+}
+function encodeEta(ms:number){const step=ms>=600_000?60_000:ms>=60_000?10_000:1_000;return "~"+fmt(Math.ceil(ms/step)*step)}
+async function pollJob(){try{
+ const s=await invoke<JobStatus>("encode_status");
+ $<HTMLProgressElement>("encodeProgress").value=s.totalMs?Math.round(s.encodedMs*100/s.totalMs):0;
+ const running=s.state==="running",time=`Elapsed ${fmt(s.elapsedMs)}`+(running?` · ETA ${s.encodedMs>=s.totalMs?"Finalizing…":s.etaMs==null?"Calculating…":encodeEta(s.etaMs)}`:"");
+ const size=`${s.state==="complete"?"Final output":s.state==="failed"||s.state==="cancelled"?"Output kept":s.state==="verifying"?"Output size":"Written"}: ${encodeSize(s.outputBytes)}`+(running?` · Estimated final size: ${s.projectedBytes==null?"Calculating…":"~"+encodeSize(s.projectedBytes)}`:"");
+ status(`${s.state} · Timeline ${fmt(s.encodedMs)}/${fmt(s.totalMs)}\n${time}\n${size}\n${s.message}\n${s.directory}`);
+ activeJob=["running","cancelling","verifying"].includes(s.state);$("cancel").hidden=s.state!=="running";if(activeJob)setTimeout(pollJob,750)
+}catch(e){status(e);setTimeout(pollJob,2000)}}
 $<HTMLInputElement>("name").onchange=e=>{project.name=(e.target as HTMLInputElement).value;change()};
 $<HTMLInputElement>("crf").onchange=e=>{const selected=project.encoder.selected,value=Math.min(51,Math.max(encoderControls[selected].min,Math.floor(Number((e.target as HTMLInputElement).value)||0)));if(selected==="cpu")project.crf=value;else project.encoder[selected].quality=value;change();renderEncoderSettings()};
 $<HTMLSelectElement>("preset").onchange=e=>{const selected=project.encoder.selected,preset=(e.target as HTMLSelectElement).value;if(selected==="cpu")project.preset=preset;else project.encoder[selected].preset=preset;change();renderEncoderSettings()};
@@ -570,6 +599,25 @@ function renderTrackSettings(){
  const subLanguages=[...new Set(project.clips.flatMap(c=>c.subtitles.map(s=>s.language)))].sort();
  if(!subLanguages.length)panel.append(text("p","No soft subtitle tracks attached."));
  for(const source of subLanguages)language("Soft subtitle · "+source,t.subtitleLanguages[source]??"",code=>{if(code)t.subtitleLanguages[source]=code;else delete t.subtitleLanguages[source]},"Preserve "+source);
+ panel.append(text("h3","Burn subtitles into video"));
+ const burn=t.burnIn,selectedLanguage=document.createElement("select");
+ selectedLanguage.replaceChildren(new Option("Off (keep soft subtitles)",""),...subLanguages.map(code=>new Option(subtitleLabel(code),code)));
+ if(burn.language&&!subLanguages.includes(burn.language))selectedLanguage.append(new Option("Missing language ("+burn.language+")",burn.language));
+ selectedLanguage.value=burn.language;selectedLanguage.setAttribute("aria-label","Burn-in subtitle language");
+ selectedLanguage.onchange=()=>{burn.language=selectedLanguage.value;if(burn.language)previewLanguage=burn.language;change();renderTrackSettings()};
+ panel.append(field("Burn-in language",selectedLanguage));
+ const font=document.createElement("input");font.type="text";font.value=burn.fontFamily;font.maxLength=80;font.setAttribute("aria-label","Subtitle font family");font.disabled=!burn.language;
+ const families=document.createElement("datalist");families.id="subtitleFonts";for(const name of ["Arial","Verdana","Tahoma","Calibri","DejaVu Sans","Liberation Sans","Noto Sans","Noto Sans CJK JP","Segoe UI"])families.append(new Option(name));
+ font.setAttribute("list",families.id);panel.append(families);
+ font.onchange=()=>{const v=font.value.trim();if(!/^[A-Za-z0-9 ._-]{1,80}$/.test(v)){font.setCustomValidity("Use a simple font family name.");font.reportValidity();font.value=burn.fontFamily;font.setCustomValidity("");return}burn.fontFamily=v;font.value=v;change()};
+ panel.append(field("Font family",font));
+ const size=document.createElement("input");size.type="number";size.min="10";size.max="64";size.step="1";size.value=String(burn.fontSize);size.disabled=!burn.language;
+ size.setAttribute("aria-label","Subtitle font size");size.onchange=()=>{if(!size.checkValidity()||!Number.isInteger(size.valueAsNumber)||size.valueAsNumber<10||size.valueAsNumber>64){size.reportValidity();size.value=String(burn.fontSize);return}burn.fontSize=size.valueAsNumber;change()};
+ panel.append(field("Font size (relative)",size));
+ const color=document.createElement("input");color.type="color";color.value=burn.color;color.disabled=!burn.language;color.setAttribute("aria-label","Subtitle text color");color.onchange=()=>{burn.color=color.value;change()};
+ panel.append(field("Text color",color));
+ panel.append(text("p","The selected language is permanently rendered with a black outline and omitted from soft tracks; other languages remain selectable. Preview uses approximate browser styling; installed fonts, libass layout, source cropping and renderer metrics may differ."));
+
 }
 $("encodeSettings").onclick=()=>{renderEncoderSettings();renderTrackSettings();$<HTMLDialogElement>("encodeDialog").showModal();void refreshEncoders()};
 $("closeEncode").onclick=()=>$<HTMLDialogElement>("encodeDialog").close();
@@ -616,7 +664,8 @@ function previewTick(){previewFrame=null;updatePreviewPosition();if(timelinePlay
 video().onplay=()=>{stopPreviewFrames();previewFrame=requestAnimationFrame(previewTick)};
 video().onpause=()=>{if(video().paused){stopPreviewFrames();renderPreviewCue()}};
 video().ontimeupdate=video().onseeked=updatePreviewPosition;
-video().onseeking=video().onloadeddata=renderPreviewCue;
+video().onseeking=renderPreviewCue;video().onloadeddata=()=>{syncBurnPreviewStyle();renderPreviewCue()};
+new ResizeObserver(syncBurnPreviewStyle).observe($("previewStage"));
 video().onended=()=>{if(video().ended)advancePreview()};
 video().onerror=()=>{renderPreviewCue();if(selected<0)return;timelinePlaying=false;$("previewHint").textContent="Original decoder unavailable. Create a local low-resolution preview; source kept intact.";$("proxy").hidden=false;$("playTimeline").textContent="▶ Play timeline"};
 $("proxy").onclick=()=>void run(async()=>{const i=selected,c=project.clips[i];if(!c)return;const b=$<HTMLButtonElement>("proxy");b.disabled=true;$("previewHint").textContent="Preparing a temporary local preview…";try{const proxy=await invoke<string>("clip_proxy",{path:c.path,durationMs:c.durationMs,ffmpeg:ffmpeg()});if(selected===i&&project.clips[i]===c){pendingSeek=Math.max(trimStart(c)/1000,Math.min(trimEnd(c)/1000,pendingSeek));video().src=convertFileSrc(proxy);video().load();$("previewHint").textContent="Local preview (720p maximum). Final render uses the original.";b.hidden=true}}finally{b.disabled=false}});

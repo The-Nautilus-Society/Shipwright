@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.13 Nightly – live encode estimates and styled subtitle burn-in
+
+- Encode progress now shows wall-clock elapsed time, approximate remaining time, bytes written and estimated final filesize after enough progress. Final output size is measured from the completed file; estimates remain approximate and change with the content.
+- Optionally burn a selected subtitle language into the video using the export's trimmed/repeated subtitle timing, with configurable font family, relative size and text color plus a black outline. The preview approximates the chosen style; font availability and the final FFmpeg/libass render can differ. The burned language is omitted from soft tracks to avoid duplicated captions; other languages remain selectable. Off by default.
+
 ## 0.1.12 Nightly – subtitle previews and track defaults
 
 - Render attached SRT subtitles directly in the video preview, including source trims, repeats and timeline seeks. Choose a language or Off; English is preferred when available. Subtitle preview does not burn subtitles into the source or output.
