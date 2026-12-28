@@ -807,8 +807,17 @@ mod tests {
                 let run=Command::new("ffmpeg").current_dir(&job.directory).args(["-v","error","-nostdin"]).args(&args).output().unwrap();
                 assert!(run.status.success(),"{} {}",rate.as_str(),String::from_utf8_lossy(&run.stderr));
                 assert_eq!(job.output_fps,rate);
+                // The untrimmed concat uses the actual video frames; container
+                // duration can include a slightly longer AAC tail (FFmpeg 6/7 differ).
+                // Trimmed jobs have an explicitly calculated, exact frame count.
                 let frames=rate.timeline_units(job.duration_ms).unwrap();
-                crate::encoders::verify_main10_rate(&output,"ffprobe",rate,Some(frames)).unwrap();
+                crate::encoders::verify_main10_rate(&output,"ffprobe",rate,if trimmed{Some(frames)}else{None})
+                    .unwrap_or_else(|e|panic!("{} trimmed={trimmed}: {e}",rate.as_str()));
+                if !trimmed{
+                    let count=Command::new("ffprobe").args(["-v","error","-select_streams","V:0","-show_entries","stream=nb_frames","-of","csv=p=0"]).arg(&output).output().unwrap();
+                    let actual=String::from_utf8_lossy(&count.stdout).trim().parse::<u64>().unwrap();
+                    assert!(actual.abs_diff(frames)<=1,"{} fps: {actual} frames vs nominal {frames} from container duration",rate.as_str());
+                }
                 let (duration,streams)=probe(&output,"ffprobe").unwrap();
                 assert!(duration.abs_diff(job.duration_ms)<=50);
                 assert!(streams.iter().any(|v|v.codec_type=="audio"));

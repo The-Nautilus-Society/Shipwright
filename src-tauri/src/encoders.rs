@@ -296,7 +296,7 @@ pub fn verify_main10_rate(path: &Path, ffprobe: &str, rate: FrameRate, expected_
         && v.pix_fmt.as_deref() == Some("yuv420p10le")
         && v.r_frame_rate.as_deref().and_then(|s|FrameRate::parse(s).ok()) == Some(rate)
         && expected_frames.is_none_or(|n| v.nb_frames.as_deref().and_then(|s|s.parse().ok())==Some(n))
-    ) { Ok(()) } else { Err(format!("Encoder output was not HEVC Main10, 10-bit, {} fps with the expected frame count",rate.label())) }
+    ) { Ok(()) } else { Err(format!("Encoder output was not HEVC Main10, 10-bit, {} fps with the expected frame count {:?}. Probe: {}",rate.label(),expected_frames,output.chars().take(600).collect::<String>())) }
 }
 
 #[cfg(test)]
