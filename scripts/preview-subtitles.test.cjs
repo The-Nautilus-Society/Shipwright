@@ -29,7 +29,24 @@ let browser,server,page;
     if(cmd.includes('plugin:dialog|message'))return 'Yes';
     if(cmd==='check_tools')return {ffmpeg:'ffmpeg',ffprobe:'ffprobe',ffmpegOk:true,ffprobeOk:true,canDownload:false};
     if(cmd==='import_clips')return {clips,sourceDirectory:'/synthetic',unmatchedSubtitles:[],errors:[]};
-    if(cmd==='preview_subtitles'){await new Promise(r=>setTimeout(r,args.path.includes('eng')?75:10));if(args.durationMs!==3000||args.trimStartMs!==500||args.trimEndMs!==2500)throw Error('wrong source trim range');return [[500,1500,args.path.includes('.eng.')?'English synthetic cue':'Chinese synthetic cue'],[2000,2500,'End caption']]}
+    if(cmd==='preview_subtitles'){
+      await new Promise(r=>setTimeout(r,args.language==='eng'?75:10));
+      const out=[];let cursor=0;
+      const full=args.project.clips.reduce((n,c)=>n+((c.trimEndMs??c.durationMs)-(c.trimStartMs??0))*c.repeats,0);
+      for(const c of args.project.clips){
+        const start=c.trimStartMs??0,end=c.trimEndMs??c.durationMs;
+        for(let i=0;i<c.repeats;i++){
+          if(c.subtitles.some(s=>s.language===args.language)){
+            for(const [a,b,t] of [[500,1500,args.language==='eng'?'English synthetic cue':'Chinese synthetic cue'],[2000,3466,'End caption']]){
+              const x=cursor+Math.max(a,start)-start,y=Math.min(full,cursor+Math.min(b,end<c.durationMs?end:Infinity)-start);
+              if(x<y)out.push([x,y,t]);
+            }
+          }
+          cursor+=end-start;
+        }
+      }
+      return out.sort((a,b)=>a[0]-b[0]);
+    }
     if(cmd==='clip_proxy'||cmd==='clip_thumbnail')return '/clip1.webm';
     if(cmd==='detect_encoders'){window.lastProbeFps=args.outputFps;return [{encoder:'cpu',available:true}]};if(cmd==='list_projects')return [];
     if(cmd==='export_job')return {directory:'/synthetic-job',args:[],durationMs:4000,languages:['eng','zho']};
@@ -139,6 +156,15 @@ let browser,server,page;
  await page.waitForFunction(()=>document.querySelector('#status').textContent.includes('Final output: 7.0 MiB'));
  assert.doesNotMatch(await page.locator('#status').textContent(),/Estimated final size/);
  console.log('PASS: live encode elapsed/ETA, written/projected size and final measured size UI.');
+ // A cue extends past the natural (not trimmed) boundary and survives seeking into the next clip.
+ await page.locator('.clipRow[data-index="0"] .orderThumb').click();
+ await page.locator('#clipDetails').click();await page.getByRole('button',{name:'Reset trim'}).click();await page.locator('#closeClip').click();
+ await page.selectOption('#previewSubtitle','eng');await page.waitForFunction(()=>document.querySelector('#video').readyState>=2);await seek(2.8);await waitCaption('End caption');
+ await page.locator('.clipRow[data-index="1"] .orderThumb').click();
+ await page.waitForFunction(()=>document.querySelector('#video').src.endsWith('clip2.webm')&&document.querySelector('#video').readyState>=2);
+ await seek(.7);await waitCaption('End caption');
+ await seek(1.1);await page.waitForFunction(()=>document.querySelector('#previewCaption').hidden);
+ console.log('PASS: a cue survives a natural boundary, including seek into the following clip.');
  await page.locator('#selectVisible').click();assert.equal(await page.locator('#selectionCount').textContent(),'2 selected');
  await page.locator('#removeSelected').click();await page.waitForFunction(()=>document.querySelectorAll('.clipRow').length===0);
  assert.deepEqual(errors,[]);console.log('PASS: built UI subtitle rendering, English default, language switch, Off, missing clip, trimmed repeat seek, inactive cues cleared.');

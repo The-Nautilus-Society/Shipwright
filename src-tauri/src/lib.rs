@@ -90,9 +90,9 @@ fn load_project(app: AppHandle, path: String) -> Result<Project, String> {
     Ok(p)
 }
 #[tauri::command]
-async fn preview_subtitles(app:AppHandle,path:String,duration_ms:u64,trim_start_ms:u64,trim_end_ms:u64)->Result<Vec<(u64,u64,String)>,String>{
-    if !app.asset_protocol_scope().is_allowed(Path::new(&path)){return Err("Subtitle is not in an approved project or file selection.".into())}
-    tauri::async_runtime::spawn_blocking(move||project::preview_subtitle_cues(Path::new(&path),duration_ms,trim_start_ms,trim_end_ms)).await.map_err(|e|e.to_string())?
+async fn preview_subtitles(app:AppHandle,project:Project,language:String)->Result<Vec<project::Cue>,String>{
+    if !project.clips.iter().flat_map(|clip|&clip.subtitles).filter(|sub|sub.language==language).all(|sub|app.asset_protocol_scope().is_allowed(Path::new(&sub.path))){return Err("Subtitle is not in an approved project or file selection.".into())}
+    tauri::async_runtime::spawn_blocking(move||project::timeline_subtitles(&project,Some(&language)).map(|mut all|all.remove(&language).unwrap_or_default())).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn detect_encoders(state:State<'_,MediaState>,cache:State<'_,encoders::EncoderCache>,ffmpeg:String,ffprobe:String,output_fps:project::FrameRate,force:bool)->Result<Vec<encoders::EncoderCapability>,String>{

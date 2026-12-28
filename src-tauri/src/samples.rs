@@ -68,7 +68,9 @@ pub fn start(runner:&Runner,cache:&EncoderCache,project:&Project,dir:&Path,ffmpe
     let count=fs::read_dir(dir).map_err(|e|e.to_string())?.filter_map(Result::ok).filter(|entry|entry.file_name().to_string_lossy().starts_with("sample-")).count();
     if count>=8{return Err("Eight samples are already cached. Clear the comparison before adding more.".into())}
     let folder=tempfile::Builder::new().prefix("sample-").tempdir_in(dir).map_err(|e|e.to_string())?;
-    let job=project::export(&sample,folder.path(),ffmpeg,ffprobe)?;
+    let end=start_ms.checked_add(timeline_duration(&sample)?).ok_or("Sample timeline overflow")?;
+    let cues=project::slice_subtitles(project::timeline_subtitles(project,None)?,start_ms,end);
+    let job=project::export_with_subtitles(&sample,folder.path(),ffmpeg,ffprobe,Some(cues))?;
     let result=SampleJob{directory:job.directory.clone(),start_ms,duration_ms:job.duration_ms,full_duration_ms,source_bytes};
     runner.start_job(job,ffmpeg,ffprobe)?;
     folder.keep();

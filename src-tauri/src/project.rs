@@ -359,13 +359,17 @@ fn parse_srt(text: &str, duration: u64) -> Result<Vec<(u64,u64,String)>> {
         let timing=if first.contains("-->"){first}else{lines.next().ok_or_else(||context("Missing subtitle timing"))?};
         let (a,b)=timing.split_once("-->").ok_or_else(||context("Missing subtitle timing"))?;
         let a=parse_timestamp(a).map_err(|e|context(&e))?;let b=parse_timestamp(b.split_whitespace().next().ok_or_else(||context("Missing subtitle end"))?).map_err(|e|context(&e))?;
-        if a>=b || a>=duration || b>duration {return Err(context(&format!("{} --> {} is not a valid range within the source duration {}. Review the SRT timing before export.",stamp(a),stamp(b),stamp(duration))))}
+        if a>=b || a>=duration {return Err(context(&format!("{} --> {} is not a valid range within the source duration {}. Review the SRT timing before export.",stamp(a),stamp(b),stamp(duration))))}
         cues.push((a,b,lines.collect::<Vec<_>>().join("\n")));
     }
     Ok(cues)
 }
 fn read_srt(path: &str) -> Result<String> {
-    decode_srt(fs::read(path).map_err(err)?)
+    use std::io::Read;
+    const LIMIT:u64=16*1024*1024;
+    let mut bytes=Vec::new();fs::File::open(path).map_err(err)?.take(LIMIT+1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64>LIMIT{return Err("Subtitle file exceeds 16 MiB.".into())}
+    decode_srt(bytes)
 }
 fn decode_srt(bytes:Vec<u8>)->Result<String>{
     if bytes.starts_with(&[0xff,0xfe]) || bytes.starts_with(&[0xfe,0xff]) {
@@ -378,14 +382,64 @@ fn decode_srt(bytes:Vec<u8>)->Result<String>{
 fn intersect_cue(a:u64,b:u64,start:u64,end:u64)->Option<(u64,u64)>{
     let (a,b)=(a.max(start),b.min(end));(a<b).then_some((a,b))
 }
-pub(crate) fn preview_subtitle_cues(path:&Path,duration:u64,start:u64,end:u64)->Result<Vec<(u64,u64,String)>>{
-    use std::io::Read;
-    if !path.is_absolute()||!path.extension().is_some_and(|e|e.eq_ignore_ascii_case("srt"))||!path.is_file(){return Err("Select an existing SubRip (.srt) file.".into())}
-    if start>=end||end>duration{return Err("Invalid subtitle preview range.".into())}
-    const LIMIT:u64=16*1024*1024;
-    let mut bytes=Vec::new();fs::File::open(path).map_err(err)?.take(LIMIT+1).read_to_end(&mut bytes).map_err(err)?;
-    if bytes.len() as u64>LIMIT{return Err("Subtitle preview file exceeds 16 MiB.".into())}
-    Ok(parse_srt(&decode_srt(bytes)?,duration)?.into_iter().filter_map(|(a,b,text)|intersect_cue(a,b,start,end).map(|(a,b)|(a,b,text))).collect())
+pub(crate) type Cue=(u64,u64,String);
+pub(crate) type SubtitleTimeline=BTreeMap<String,Vec<Cue>>;
+fn timeline_duration(p:&Project)->Result<u64>{
+    p.clips.iter().try_fold(0u64,|sum,c|sum.checked_add(c.effective_duration().checked_mul(u64::from(c.repeats)).ok_or("Timeline duration overflow")?).ok_or("Timeline duration overflow".into()))
+}
+// MP4 mov_text cannot preserve overlapping packets. Split overlaps into
+// non-overlapping intervals with both active texts, also used in preview/burn-in.
+fn merge_overlaps(mut cues:Vec<Cue>)->Vec<Cue>{
+    cues.sort_by_key(|c|c.0);
+    if cues.windows(2).all(|w|w[0].1<=w[1].0){return cues}
+    let mut events:BTreeMap<u64,Vec<(bool,usize)>>=BTreeMap::new();
+    for (i,(a,b,_)) in cues.iter().enumerate(){events.entry(*a).or_default().push((true,i));events.entry(*b).or_default().push((false,i));}
+    let mut active=BTreeSet::<usize>::new();let mut previous=0;let mut result:Vec<Cue>=Vec::new();
+    for (time,changes) in events{
+        if time>previous&&!active.is_empty(){
+            let content=active.iter().map(|i|cues[*i].2.as_str()).collect::<Vec<_>>().join("\n");
+            if let Some(last)=result.last_mut().filter(|c|c.1==previous&&c.2==content){last.1=time}else{result.push((previous,time,content))}
+        }
+        for (start,i) in changes{if start{active.insert(i);}else{active.remove(&i);}}
+        previous=time;
+    }
+    result
+}
+pub(crate) fn timeline_subtitles(p:&Project,only:Option<&str>)->Result<SubtitleTimeline>{
+    p.validate()?;
+    let total=timeline_duration(p)?;let mut cursor=0;let mut all=SubtitleTimeline::new();
+    for clip in &p.clips{
+        let mut languages=BTreeSet::new();let mut subtitles=Vec::new();
+        for sub in &clip.subtitles{
+            if only.is_some_and(|lang|lang!=sub.language){continue}
+            if !languages.insert(&sub.language){return Err(format!("Multiple {} subtitles for {} (duplicate: {})",sub.language,clip.label,sub.path))}
+            let context=|e:String|format!("Subtitle {} for clip \"{}\": {e}",sub.path,clip.label);
+            let cues=parse_srt(&read_srt(&sub.path).map_err(&context)?,clip.duration_ms).map_err(context)?;
+            subtitles.push((&sub.language,cues));
+        }
+        // A natural source boundary is continuous in the output. Only a
+        // deliberately shortened end or the entire timeline end caps a cue.
+        let limit=if clip.trim_end()<clip.duration_ms{clip.trim_end()}else{u64::MAX};
+        for _ in 0..clip.repeats{
+            for (lang,cues) in &subtitles{
+                for (a,b,text) in cues{
+                    if let Some((a,b))=intersect_cue(*a,*b,clip.trim_start_ms,limit){
+                        let a=cursor.saturating_add(a-clip.trim_start_ms);
+                        let b=cursor.saturating_add(b-clip.trim_start_ms).min(total);
+                        if a<b{all.entry((*lang).clone()).or_default().push((a,b,text.clone()));}
+                    }
+                }
+            }
+            cursor+=clip.effective_duration();
+        }
+    }
+    Ok(all.into_iter().map(|(lang,cues)|(lang,merge_overlaps(cues))).collect())
+}
+pub(crate) fn slice_subtitles(all:SubtitleTimeline,start:u64,end:u64)->SubtitleTimeline{
+    all.into_iter().filter_map(|(lang,cues)|{
+        let clipped:Vec<_>=cues.into_iter().filter_map(|(a,b,text)|intersect_cue(a,b,start,end).map(|(a,b)|(a-start,b-start,text))).collect();
+        (!clipped.is_empty()).then_some((lang,clipped))
+    }).collect()
 }
 fn subtitle_language<'a>(tracks:&'a TrackMetadata,source:&'a str)->&'a str{
     tracks.subtitle_languages.get(source).filter(|s|!s.is_empty()).map(String::as_str).unwrap_or(source)
@@ -408,6 +462,9 @@ fn timeline_units(ms:u64,rate:u64)->Result<u64>{
     ms.checked_mul(rate).and_then(|n|n.checked_add(500)).map(|n|n/1000).ok_or("Timeline duration overflow".into())
 }
 pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<ExportJob>{
+    export_with_subtitles(p,directory,ffmpeg,ffprobe,None)
+}
+pub(crate) fn export_with_subtitles(p:&Project,directory:&Path,ffmpeg:&str,ffprobe:&str,subtitles:Option<SubtitleTimeline>)->Result<ExportJob>{
     p.validate()?; validate_streams(p)?;
     if !directory.is_absolute() || !directory.is_dir() { return Err("Select an existing output directory".into()); }
     let trimmed=p.clips.iter().any(Clip::is_trimmed);
@@ -422,7 +479,7 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         audio.map(|s|s.sample_rate.as_deref().and_then(|s|s.parse::<u64>().ok()).filter(|n|*n>0&&*n<=384000).ok_or("Unknown audio sample rate")).transpose()?
     }else{None};
     let mut metadata=";FFMETADATA1\n".to_owned();
-    let mut all_cues: BTreeMap<String,Vec<(u64,u64,String)>>=BTreeMap::new();
+    let all_cues=match subtitles{Some(cues)=>cues,None=>timeline_subtitles(p,None)?};
     let mut cursor=0u64;
     let mut first_audio_language=None;
     for clip in &p.clips {
@@ -430,14 +487,6 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
         let (actual_ms, actual_streams, language) = probe_with_audio_language(Path::new(&clip.path), ffprobe)?;
         if cursor==0{first_audio_language=language;}
         if actual_ms != clip.duration_ms || actual_streams != clip.streams { return Err(format!("Clip metadata changed: {}; import it again before exporting.", clip.label)); }
-        let mut languages=BTreeSet::new();
-        let mut subtitles=Vec::new();
-        for s in &clip.subtitles {
-            if !languages.insert(&s.language) {return Err(format!("Multiple {} subtitles for {} (duplicate: {})",s.language,clip.label,s.path))}
-            let context=|e:String|format!("Subtitle {} for clip \"{}\": {e}",s.path,clip.label);
-            let cues=parse_srt(&read_srt(&s.path).map_err(&context)?,clip.duration_ms).map_err(context)?;
-            subtitles.push((s.language.clone(),cues));
-        }
         let start=cursor;
         for _ in 0..clip.repeats {
             let next=cursor.checked_add(clip.effective_duration()).ok_or("Timeline duration overflow")?;
@@ -463,11 +512,6 @@ pub fn export(p:&Project, directory:&Path, ffmpeg:&str, ffprobe:&str)->Result<Ex
                     graph.push_str(&format!("[{i}:a:0]aresample=first_pts=0,atrim=start_sample={start_sample}:end_sample={end_sample},asetpts=N/SR/TB,apad=whole_len={samples},atrim=end_sample={samples}[a{i}];\n"));
                 }
             } else { concat.push_str(&escape_concat(&clip.path)?); }
-            for (lang,cues) in &subtitles {
-                for (a,b,text) in cues {
-                    if let Some((a,b))=intersect_cue(*a,*b,clip.trim_start_ms,clip.trim_end()){all_cues.entry(lang.clone()).or_default().push((cursor+(a-clip.trim_start_ms),cursor+(b-clip.trim_start_ms),text.clone()));}
-                }
-            }
             cursor=next;
         }
         if clip.chapter { metadata.push_str(&format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={cursor}\ntitle={}\n",metadata_value(&clip.label))); }
@@ -692,14 +736,26 @@ mod tests {
         burn.color="#ffffff".into();burn.font_size=65;assert!(burn.filter().is_err());
     }
     #[test] fn subtitle_names(){ assert_eq!(subtitle_key(Path::new("A03sub1.mp4.eng.srt")),("a03sub1".into(),"eng".into())); assert_eq!(subtitle_key(Path::new("A03sub1_4K_60FPS_SDR.chn.srt")),("a03sub1".into(),"zho".into())); }
-    #[test] fn preview_subtitles_use_source_timing_and_same_parser(){
-        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("clip.eng.SRT");
-        let text="1\r\n00:00:00,010 --> 00:00:00,100\r\nExcluded\r\n\r\n2\r\n00:00:00,100 --> 00:00:00,300\r\n<i>First line</i>\r\n日本語\r\n\r\n3\r\n00:00:00,600 --> 00:00:00,900\r\nEnd overlap\r\n";
-        let mut bytes=vec![0xff,0xfe];for unit in text.encode_utf16(){bytes.extend(unit.to_le_bytes());}fs::write(&path,bytes).unwrap();
-        assert_eq!(preview_subtitle_cues(&path,1000,125,642).unwrap(),vec![(125,300,"<i>First line</i>\n日本語".into()),(600,642,"End overlap".into())]);
-        assert!(preview_subtitle_cues(&path,1000,642,125).is_err());
-        let bad=tmp.path().join("bad.txt");fs::write(&bad,text).unwrap();assert!(preview_subtitle_cues(&bad,1000,0,1000).is_err());
-        fs::write(&path,"1\n00:00:00,100 --> 00:00:01,100\nInvalid\n").unwrap();let message=preview_subtitle_cues(&path,1000,0,1000).unwrap_err();assert!(message.contains("Cue 1")&&message.contains("00:00:01,100")&&message.contains("source duration 00:00:01,000"));
+    #[test] fn subtitle_timeline_preserves_carry_and_trims(){
+        let tmp=tempfile::tempdir().unwrap();let first=tmp.path().join("clip.eng.srt");let second=tmp.path().join("next.eng.srt");
+        let text="1\r\n00:00:00,700 --> 00:00:02,966\r\n<i>First line</i>\r\n日本語\r\n";
+        let mut bytes=vec![0xff,0xfe];for unit in text.encode_utf16(){bytes.extend(unit.to_le_bytes());}fs::write(&first,bytes).unwrap();
+        fs::write(&second,"1\n00:00:00,200 --> 00:00:00,800\nNext\n").unwrap();
+        let mut p:Project=serde_json::from_value(serde_json::json!({"version":1,"name":"fixture","crf":20,"preset":"fast","crop":null,"clips":[
+            {"path":tmp.path().join("clip.mp4"),"label":"clip","durationMs":2500,"repeats":1,"chapter":true,"streams":[],"subtitles":[{"path":first,"language":"eng"}]},
+            {"path":tmp.path().join("next.mp4"),"label":"next","durationMs":1000,"repeats":1,"chapter":true,"streams":[],"subtitles":[{"path":second,"language":"eng"}]}
+        ]})).unwrap();
+        let a="<i>First line</i>\n日本語";
+        let expected=vec![(700,2700,a.into()),(2700,2966,format!("{a}\nNext")),(2966,3300,"Next".into())];
+        assert_eq!(timeline_subtitles(&p,Some("eng")).unwrap()["eng"],expected);
+        let sliced=slice_subtitles(timeline_subtitles(&p,None).unwrap(),2500,3500);
+        assert_eq!(sliced["eng"],vec![(0,200,a.into()),(200,466,format!("{a}\nNext")),(466,800,"Next".into())]);
+        p.clips[0].trim_end_ms=Some(1500);
+        assert_eq!(timeline_subtitles(&p,None).unwrap()["eng"],vec![(700,1500,a.into()),(1700,2300,"Next".into())]);
+        p.clips.truncate(1);p.clips[0].trim_end_ms=None;p.clips[0].repeats=2;
+        assert_eq!(timeline_subtitles(&p,None).unwrap()["eng"],vec![(700,2966,a.into()),(3200,5000,a.into())]);
+        fs::write(&first,"1\n00:00:02,500 --> 00:00:03,100\nInvalid\n").unwrap();
+        let message=timeline_subtitles(&p,None).unwrap_err();assert!(message.contains("Cue 1")&&message.contains("source duration 00:00:02,500"));
     }
     #[test]
     fn older_projects_use_cpu_and_preserve_encoder_profiles() {
@@ -715,7 +771,7 @@ mod tests {
         assert_eq!(round.crf,18);assert!(!round.preview_muted);assert_eq!(round.tracks.audio_language,"jpn");
         round.validate().unwrap();
     }
-    #[test] fn timing(){let cues=parse_srt("1\r\n00:00:00,500 --> 00:00:01,250\r\nTest\r\n",2000).unwrap(); assert_eq!(cues,vec![(500,1250,"Test".into())]); assert_eq!(stamp(2500),"00:00:02,500"); assert!(parse_srt("1\n00:00:00,500 --> 00:00:02,250\nTest",2000).is_err());}
+    #[test] fn timing(){let cues=parse_srt("1\r\n00:00:00,500 --> 00:00:01,250\r\nTest\r\n",2000).unwrap(); assert_eq!(cues,vec![(500,1250,"Test".into())]); assert_eq!(stamp(2500),"00:00:02,500"); assert!(parse_srt("1\n00:00:00,500 --> 00:00:02,250\nTest",2000).is_ok());assert!(parse_srt("1\n00:00:02,000 --> 00:00:02,250\nTest",2000).is_err());}
     #[test]
     fn decoded_trim_export_preserves_timing_and_sources() {
         if Command::new("ffmpeg").arg("-version").output().is_err() || Command::new("ffprobe").arg("-version").output().is_err() { return; }
@@ -858,7 +914,7 @@ mod tests {
         assert_eq!(clips.len(),1); clips[0].repeats=2;
         let mut p=Project{version:1,name:"Synthetic".into(),clips,crf:20,preset:"fast".into(),output_fps:Default::default(),crop:None,preview_muted:true,tracks:Default::default(),encoder:Default::default()};
         let subtitle_path=tmp.path().join("clip.eng.srt");let good=fs::read(&subtitle_path).unwrap();
-        fs::write(&subtitle_path,"1\n00:00:00,200 --> 00:00:09,000\nOut of range\n").unwrap();
+        fs::write(&subtitle_path,"1\n00:00:08,200 --> 00:00:09,000\nOut of range\n").unwrap();
         let error=export(&p,tmp.path(),"ffmpeg","ffprobe").err().unwrap();assert!(error.contains("clip.eng.srt")&&error.contains("Cue 1")&&error.contains("00:00:09,000"));
         fs::write(&subtitle_path,good).unwrap();
         // An expanded angle group is two ordinary timeline passes through the same sources.

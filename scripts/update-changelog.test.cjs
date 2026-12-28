@@ -18,7 +18,7 @@ let server,browser,page;
   window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},transformCallback:()=>++seq,unregisterCallback:()=>{},convertFileSrc:p=>p,invoke:async(cmd,args)=>{
    const f=window.fixture;
    if(cmd==='release_channel')return 'nightly';
-   if(cmd.includes('plugin:app|version'))return '0.1.13';
+   if(cmd.includes('plugin:app|version'))return '0.1.14';
    if(cmd==='signing_enabled'||cmd==='portable_mode'||cmd==='portable_update_supported')return true;
    if(cmd==='project_directory')return '/fixture';
    if(cmd==='list_projects')return [];
@@ -28,17 +28,17 @@ let server,browser,page;
     f.checkCalls++;
     if(f.phase==='error')throw Error('Simulated offline check');
     if(f.phase==='current')return null;
-    return {rid:++seq,currentVersion:'0.1.13',version:'0.1.14',date:'2026-12-29T00:00:00Z',body:'Offer notes before API indexing',rawJson:{}};
+    return {rid:++seq,currentVersion:'0.1.14',version:'0.1.15',date:'2026-12-29T00:00:00Z',body:'Offer notes before API indexing',rawJson:{}};
    }
    if(cmd==='release_history'){
     f.historyCalls++;
     if(f.phase==='first')throw Error('Simulated GitHub API unavailable');
     assertPage(args.page);
     return {releases:[
-     {version:'0.1.15',date:'2026-12-30',title:'Published later',body:'Published but not offered on this platform',prerelease:true},
-     {version:'0.1.14',date:'2026-12-29',title:'Published offer',body:'Full published notes',prerelease:true},
-     {version:'0.1.13',date:'2026-12-28',title:'Installed',body:'Installed notes',prerelease:true},
-     {version:'0.1.12',date:'2026-12-28',title:'Older',body:'Older notes',prerelease:true}
+     {version:'0.1.16',date:'2026-12-30',title:'Published later',body:'Published but not offered on this platform',prerelease:true},
+     {version:'0.1.15',date:'2026-12-29',title:'Published offer',body:'Full published notes',prerelease:true},
+     {version:'0.1.14',date:'2026-12-28',title:'Installed',body:'Installed notes',prerelease:true},
+     {version:'0.1.13',date:'2026-12-28',title:'Older',body:'Older notes',prerelease:true}
     ],hasMore:false};
    }
    if(cmd.includes('install')||cmd.includes('download_and_install')){f.installs++;throw Error('Fixture forbids installation')}
@@ -50,7 +50,7 @@ let server,browser,page;
  });
  await page.goto('http://127.0.0.1:'+server.address().port);
  await page.waitForFunction(()=>!document.querySelector('#updateAvailable').hidden);
- assert.match(await page.locator('#buildBadge').textContent(),/v0\.1\.13.*v0\.1\.14/);
+ assert.match(await page.locator('#buildBadge').textContent(),/v0\.1\.14.*v0\.1\.15/);
  await page.locator('#updateAvailable').click();
  await page.waitForFunction(()=>document.querySelector('#historyStatus').textContent.includes('Using cached'));
  assert.match(await page.locator('#changelogList').textContent(),/Offer notes before API indexing/);
@@ -63,14 +63,14 @@ let server,browser,page;
  assert.match(await page.locator('#changelogList').textContent(),/Published but not offered on this platform/);
  assert.doesNotMatch(await page.locator('#changelogList').textContent(),/Offer notes before API indexing/);
  await page.locator('#onlyNew').check();
- assert.match(await page.locator('#changelogList').textContent(),/v0\.1\.13/);
  assert.match(await page.locator('#changelogList').textContent(),/v0\.1\.14/);
  assert.match(await page.locator('#changelogList').textContent(),/v0\.1\.15/);
- assert.doesNotMatch(await page.locator('#changelogList').textContent(),/v0\.1\.12/);
+ assert.match(await page.locator('#changelogList').textContent(),/v0\.1\.16/);
+ assert.doesNotMatch(await page.locator('#changelogList').textContent(),/v0\.1\.13/);
  await page.evaluate(()=>{window.fixture.phase='error'});
  await page.locator('#changelogCheck').click();
  await page.waitForFunction(()=>document.querySelector('#updateOffer').textContent.includes('Last offered'));
- assert.match(await page.locator('#updateAvailable').textContent(),/v0\.1\.14/);
+ assert.match(await page.locator('#updateAvailable').textContent(),/v0\.1\.15/);
  assert.equal(await page.locator('#changelogInstall').isDisabled(),true);
  await page.locator('#closeChangelog').click();
  await page.evaluate(()=>{window.fixture.phase='current'});

@@ -119,12 +119,15 @@ function syncBurnPreviewStyle(){
  el.style.bottom=((stage.clientHeight-shown)/2+14*scale)+"px";
 }
 function renderPreviewCue(){
- const v=video(),ms=v.currentTime*1000,active:number[]=[];
- // ponytail: only scan the one currently displayed SRT, never the entire project.
- if(v.readyState>0&&!v.seeking&&!scrubbing&&!v.error)for(let i=0;i<previewCues.length;i++){const [a,b]=previewCues[i];if(a<=ms&&ms<b)active.push(i)}
- const key=active.join(","),el=$("previewCaption");if(key===visibleCueKey)return;visibleCueKey=key;el.replaceChildren();el.hidden=!active.length;
- for(const i of active){const [a,b,text]=previewCues[i],span=document.createElement("span");
-  // WebVTT's native cue parser handles safe italic/bold/line-break markup.
+ const v=video(),c=project.clips[selected],el=$("previewCaption");let active=-1;
+ // Merged cues are sorted and non-overlapping, including cross-clip carry.
+ if(c&&v.readyState>0&&!v.seeking&&!scrubbing&&!v.error){
+  const ms=previewPosition(c,v.currentTime);let lo=0,hi=previewCues.length;
+  while(lo<hi){const mid=(lo+hi)>>>1;if(previewCues[mid][0]<=ms)lo=mid+1;else hi=mid}
+  if(lo&&ms<previewCues[lo-1][1])active=lo-1;
+ }
+ const key=String(active);if(key===visibleCueKey)return;visibleCueKey=key;el.replaceChildren();el.hidden=active<0;
+ if(active>=0){const [a,b,text]=previewCues[active],span=document.createElement("span");
   if(typeof VTTCue!=="undefined"&&typeof VTTCue.prototype.getCueAsHTML==="function")span.append(new VTTCue(a/1000,b/1000,text).getCueAsHTML());else span.textContent=text;
   el.append(span);
  }
@@ -138,18 +141,19 @@ function syncPreviewSubtitles(){
  const optionsKey=languages.join(",");
  if(select.dataset.languages!==optionsKey){select.dataset.languages=optionsKey;select.replaceChildren(new Option("Off","off"),...languages.map(code=>new Option(subtitleLabel(code),code)))}
  select.value=languages.includes(previewLanguage)?previewLanguage:"off";select.disabled=!c||!languages.length;syncBurnPreviewStyle();
- const matches=c&&select.value!=="off"?c.subtitles.filter(s=>s.language===select.value):[];
- const key=JSON.stringify([c?.path,select.value,matches.map(s=>s.path),c?.durationMs,c&&trimStart(c),c&&trimEnd(c)]);
- if(key===subtitleKey)return;
+ const language=select.value;
+ const key=JSON.stringify([language,project.clips.map(clip=>[clip.path,clip.durationMs,trimStart(clip),trimEnd(clip),clip.repeats,clip.subtitles.filter(s=>s.language===language).map(s=>s.path)])]);
+ const missing=()=>{const current=project.clips[selected];return current&&!current.subtitles.some(s=>s.language===language)?`No ${subtitleLabel(language)} subtitles attached to this clip; earlier cues may continue.`:""};
+ if(key===subtitleKey){if(language!=="off"&&$("previewSubtitleStatus").textContent!=="Loading subtitles…"&&!$("previewSubtitleStatus").classList.contains("error"))subtitleStatus(missing());return}
  clearPreviewSubtitles();subtitleKey=key;
- if(!c||select.value==="off")return;
- if(matches.length!==1){subtitleStatus(matches.length?"Multiple matching subtitles; choose one in Clip details.":`No ${subtitleLabel(select.value)} subtitles for this clip.`,matches.length>1);return}
+ if(!c||language==="off")return;
  const generation=subtitleGeneration;
  subtitleStatus("Loading subtitles…");
- void invoke<SubtitleCue[]>("preview_subtitles",{path:matches[0].path,durationMs:c.durationMs,trimStartMs:trimStart(c),trimEndMs:trimEnd(c)}).then(cues=>{
+ void invoke<SubtitleCue[]>("preview_subtitles",{project,language}).then(cues=>{
   if(generation!==subtitleGeneration)return;
-  previewCues=cues;renderPreviewCue();subtitleStatus("");
- }).catch(e=>{if(generation===subtitleGeneration){clearPreviewSubtitles();subtitleKey=key;subtitleStatus("Unable to preview "+matches[0].path.split(/[\\/]/).at(-1)+": "+String(e),true)}});
+  previewCues=cues;renderPreviewCue();subtitleStatus(missing());
+ }).catch(e=>{if(generation===subtitleGeneration){clearPreviewSubtitles();subtitleKey=key;subtitleStatus("Unable to preview: "+String(e),true)}});
+
 }
 const clipDuration=(c:Clip)=>trimEnd(c)-trimStart(c);
 const isTrimmed=(c:Clip)=>trimStart(c)>0||trimEnd(c)<c.durationMs;
