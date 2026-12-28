@@ -816,7 +816,11 @@ mod tests {
                 if !trimmed{
                     let count=Command::new("ffprobe").args(["-v","error","-select_streams","V:0","-show_entries","stream=nb_frames","-of","csv=p=0"]).arg(&output).output().unwrap();
                     let actual=String::from_utf8_lossy(&count.stdout).trim().parse::<u64>().unwrap();
-                    assert!(actual.abs_diff(frames)<=1,"{} fps: {actual} frames vs nominal {frames} from container duration",rate.as_str());
+                    // Use the same 50 ms bound as the muxed duration assertion. At 120 fps,
+                    // FFmpeg 6 AAC priming can legitimately add three video frames.
+                    let (numerator,denominator)=rate.ratio();
+                    let tolerance=(50*numerator).div_ceil(1000*denominator).max(1);
+                    assert!(actual.abs_diff(frames)<=tolerance,"{} fps: {actual} frames vs nominal {frames} from container duration",rate.as_str());
                 }
                 let (duration,streams)=probe(&output,"ffprobe").unwrap();
                 assert!(duration.abs_diff(job.duration_ms)<=50);
