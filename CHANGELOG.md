@@ -1,5 +1,10 @@
 # Changelog
 
+## Nightly – portable settings and project library
+
+- Store bundled media-tool paths relative to Shipwright data, migrate previous absolute managed paths, preserve external mappings, and resolve from the current data directory for every import, preview, crop and encode.
+- Open Project starts in the project folder and the project picker lists all local saved projects as well as recent external files.
+
 ## Nightly – first-run media import
 
 - Check media tools at startup; clearly flag missing executables and display import progress and errors beside the timeline. Detect tools on PATH or beside the portable app, and match sibling executables when chosen.

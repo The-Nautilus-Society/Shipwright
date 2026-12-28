@@ -4,6 +4,48 @@ pub fn supported()->bool {cfg!(all(windows,target_arch="x86_64"))}
 const BUILD:&str="ffmpeg-9.1-essentials_build";
 pub fn managed_bin(data:&Path)->PathBuf {data.join("tools").join(BUILD).join("bin")}
 
+// Bare executable names still use PATH; ./ paths are relative to Shipwright's
+// actual data directory, not the process's working directory.
+pub fn resolve(data:&Path, value:&str)->String {
+    let value=value.trim();
+    if value.starts_with("./") || value.starts_with(".\\"){
+        return data.join(&value[2..]).to_string_lossy().into_owned();
+    }
+    value.to_owned()
+}
+pub fn relative_setting(data:&Path,value:&str)->String{
+    let path=Path::new(value);
+    let relative=|p:&Path|format!("./{}",p.to_string_lossy().replace('\\',"/"));
+    if let Ok(rest)=path.strip_prefix(data){return relative(rest)}
+    // Migrate an old absolute setting when a portable copy was moved or copied.
+    if let Some(name)=path.file_name().filter(|n|n.eq_ignore_ascii_case("ffmpeg.exe")||n.eq_ignore_ascii_case("ffprobe.exe")){
+        let old_suffix=Path::new("Shipwright-data").join("tools").join(BUILD).join("bin").join(name);
+        let managed=managed_bin(data).join(name);
+        if path.is_absolute()&&path.ends_with(old_suffix)&&managed.is_file(){
+            if let Ok(rest)=managed.strip_prefix(data){return relative(rest)}
+        }
+    }
+    value.to_owned()
+}
+#[test]
+fn settings_follow_data_directory(){
+    let original=tempfile::tempdir().unwrap();
+    let moved=tempfile::tempdir().unwrap();
+    let a=original.path().join("Shipwright-data");
+    let b=moved.path().join("Shipwright-data");
+    let old=managed_bin(&a).join("ffprobe.exe");
+    let new=managed_bin(&b).join("ffprobe.exe");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&new,b"fixture").unwrap();
+    let stored=relative_setting(&a,&old.to_string_lossy());
+    assert_eq!(stored,format!("./tools/{BUILD}/bin/ffprobe.exe"));
+    assert_eq!(PathBuf::from(resolve(&b,&stored)),new);
+    assert_eq!(relative_setting(&b,&old.to_string_lossy()),stored);
+    assert_eq!(resolve(&b,"ffprobe"),"ffprobe");
+    let outside=original.path().join("externally-managed-ffprobe.exe");
+    assert_eq!(relative_setting(&b,&outside.to_string_lossy()),outside.to_string_lossy().into_owned());
+}
+
 #[cfg(all(windows,target_arch="x86_64"))]
 pub fn install(data:&Path,progress:impl Fn(&str))->Result<PathBuf,String>{
     use std::{fs,io::Read,sync::Mutex};

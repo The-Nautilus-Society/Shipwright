@@ -12,7 +12,8 @@ fn approve(app: &AppHandle, path: &Path) -> Result<(), String> {
     app.asset_protocol_scope().allow_file(path).map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn import_clips(app: AppHandle, paths: Vec<String>, ffprobe: String) -> Result<project::ImportReport, String> {
+async fn import_clips(app: AppHandle, state:State<'_,MediaState>, paths: Vec<String>, ffprobe: String) -> Result<project::ImportReport, String> {
+    let ffprobe=tools::resolve(&state.data,&ffprobe);
     let report = tauri::async_runtime::spawn_blocking(move || {
         let paths:Vec<PathBuf>=paths.into_iter().map(PathBuf::from).collect();
         if paths.len()==1 && paths[0].is_dir(){project::import_dir(&paths[0],&ffprobe)}
@@ -27,9 +28,9 @@ struct ToolStatus { ffmpeg:String, ffprobe:String, ffmpeg_ok:bool, ffprobe_ok:bo
 fn tool_path(data:&Path, requested:&str, other:&str, name:&str)->(String,bool){
     let binary=if cfg!(windows){format!("{name}.exe")}else{name.into()};
     let mut candidates=Vec::new();
-    if !requested.trim().is_empty(){candidates.push(requested.trim().to_owned());}
+    if !requested.trim().is_empty(){candidates.push(tools::resolve(data,&tools::relative_setting(data,requested.trim())));}
     else{
-        if let Some(dir)=Path::new(other).parent().filter(|p|p.is_absolute()){candidates.push(dir.join(&binary).to_string_lossy().into_owned());}
+        if let Some(dir)=Path::new(&tools::resolve(data,other)).parent().filter(|p|p.is_absolute()){candidates.push(dir.join(&binary).to_string_lossy().into_owned());}
         let managed=tools::managed_bin(data).join(&binary);if managed.is_file(){candidates.push(managed.to_string_lossy().into_owned());}
         if let Ok(exe)=std::env::current_exe(){if let Some(dir)=exe.parent(){
             for sub in ["","bin","tools"]{let p=dir.join(sub).join(&binary);if p.is_file(){candidates.push(p.to_string_lossy().into_owned());}}
@@ -37,7 +38,7 @@ fn tool_path(data:&Path, requested:&str, other:&str, name:&str)->(String,bool){
         candidates.push(binary);
     }
     for candidate in &candidates{
-        if media::command(candidate).arg("-version").output().is_ok_and(|o|o.status.success()){return (candidate.clone(),true);}
+        if media::command(candidate).arg("-version").output().is_ok_and(|o|o.status.success()){return (tools::relative_setting(data,candidate),true);}
     }
     (requested.to_owned(),false)
 }
@@ -55,7 +56,7 @@ async fn download_media_tools(app:AppHandle,state:State<'_,MediaState>)->Result<
     let data=state.data.clone();
     tauri::async_runtime::spawn_blocking(move||{
         let bin=tools::install(&data,|message|{let _=app.emit("media-tools-progress",message);})?;
-        Ok(ToolStatus{ffmpeg:bin.join("ffmpeg.exe").to_string_lossy().into_owned(),ffprobe:bin.join("ffprobe.exe").to_string_lossy().into_owned(),ffmpeg_ok:true,ffprobe_ok:true,can_download:tools::supported()})
+        Ok(ToolStatus{ffmpeg:tools::relative_setting(&data,&bin.join("ffmpeg.exe").to_string_lossy()),ffprobe:tools::relative_setting(&data,&bin.join("ffprobe.exe").to_string_lossy()),ffmpeg_ok:true,ffprobe_ok:true,can_download:tools::supported()})
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -85,19 +86,21 @@ fn load_project(app: AppHandle, path: String) -> Result<Project, String> {
     Ok(p)
 }
 #[tauri::command]
-async fn export_job(runner:State<'_,encoding::Runner>,project: Project, directory: String, ffprobe: String) -> Result<ExportJob, String> {
+async fn export_job(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>,project: Project, directory: String, ffprobe: String) -> Result<ExportJob, String> {
+    let ffprobe=tools::resolve(&state.data,&ffprobe);
     let job=tauri::async_runtime::spawn_blocking(move || project::export(&project, Path::new(&directory), &ffprobe)).await.map_err(|e| e.to_string())??;
     runner.remember(job.clone())?;
     Ok(job)
 }
 #[tauri::command]
-fn start_encode(runner:State<'_,encoding::Runner>,ffmpeg:String,ffprobe:String)->Result<(),String>{runner.start(&ffmpeg,&ffprobe)}
+fn start_encode(runner:State<'_,encoding::Runner>,state:State<'_,MediaState>,ffmpeg:String,ffprobe:String)->Result<(),String>{runner.start(&tools::resolve(&state.data,&ffmpeg),&tools::resolve(&state.data,&ffprobe))}
 #[tauri::command]
 fn cancel_encode(runner:State<'_,encoding::Runner>)->Result<(),String>{runner.cancel()}
 #[tauri::command]
 fn encode_status(runner:State<'_,encoding::Runner>)->Result<encoding::JobStatus,String>{runner.status()}
 #[tauri::command]
 async fn clip_thumbnail(app:AppHandle, state:State<'_,MediaState>, path:String, duration_ms:u64, ffmpeg:String)->Result<String,String>{
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);
     let dir=state.data.join("cache/thumbs"); let lock=state.thumbnails.clone();
     let thumb=tauri::async_runtime::spawn_blocking(move||{
         let _guard=lock.lock().map_err(|e|e.to_string())?;
@@ -107,18 +110,45 @@ async fn clip_thumbnail(app:AppHandle, state:State<'_,MediaState>, path:String, 
 }
 #[tauri::command]
 async fn clip_proxy(app:AppHandle,state:State<'_,MediaState>,path:String,duration_ms:u64,ffmpeg:String)->Result<String,String>{
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);
     let dir=state.previews.path().to_path_buf();
     let proxy=tauri::async_runtime::spawn_blocking(move||media::proxy(Path::new(&path),duration_ms,&dir,&ffmpeg)).await.map_err(|e|e.to_string())??;
     approve(&app,&proxy)?; Ok(proxy.to_string_lossy().into_owned())
 }
 #[tauri::command]
-async fn detect_crop(project:Project,ffmpeg:String)->Result<media::CropResult,String>{
+async fn detect_crop(state:State<'_,MediaState>,project:Project,ffmpeg:String)->Result<media::CropResult,String>{
+    let ffmpeg=tools::resolve(&state.data,&ffmpeg);
     tauri::async_runtime::spawn_blocking(move||media::detect(&project,&ffmpeg)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 fn portable_mode(state:State<'_,MediaState>)->bool{state.portable}
 #[tauri::command]
 fn project_directory(state:State<'_,MediaState>)->String{state.data.join("projects").to_string_lossy().into_owned()}
+#[tauri::command]
+fn list_projects(state:State<'_,MediaState>)->Result<Vec<String>,String>{
+    saved_projects(&state.data.join("projects"))
+}
+fn saved_projects(dir:&Path)->Result<Vec<String>,String>{
+    let mut projects=Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e|e.to_string())?{
+        let entry=entry.map_err(|e|e.to_string())?;
+        if entry.file_type().map_err(|e|e.to_string())?.is_file()&&entry.file_name().to_string_lossy().ends_with(".shipwright.json"){
+            let modified=entry.metadata().and_then(|m|m.modified()).ok();
+            projects.push((modified,entry.path().to_string_lossy().into_owned()));
+        }
+    }
+    projects.sort_by(|a,b|b.cmp(a));
+    Ok(projects.into_iter().map(|(_,path)|path).collect())
+}
+#[test]
+fn lists_only_saved_project_files(){
+    let tmp=tempfile::tempdir().unwrap();
+    let p=tmp.path().join("test.shipwright.json");
+    fs::write(&p,b"{}").unwrap();
+    fs::write(tmp.path().join("other.json"),b"{}").unwrap();
+    fs::create_dir(tmp.path().join("not-a-file.shipwright.json")).unwrap();
+    assert_eq!(saved_projects(tmp.path()).unwrap(),vec![p.to_string_lossy().into_owned()]);
+}
 #[tauri::command]
 fn release_channel() -> &'static str { option_env!("SHIPWRIGHT_CHANNEL").unwrap_or("development") }
 #[tauri::command]
@@ -137,6 +167,6 @@ pub fn run() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![import_clips, check_tools, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
+        .invoke_handler(tauri::generate_handler![import_clips, check_tools, download_media_tools, save_project, cancel_project_save, load_project, export_job, clip_thumbnail, clip_proxy, detect_crop, portable_mode, project_directory, list_projects, release_channel, signing_enabled, start_encode, cancel_encode, encode_status])
         .run(tauri::generate_context!()).expect("Shipwright failed to start");
 }

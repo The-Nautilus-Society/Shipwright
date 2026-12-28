@@ -19,6 +19,7 @@ type ImportReport = {clips:Clip[];sourceDirectory:string;unmatchedSubtitles:stri
 type ToolStatus = {ffmpeg:string;ffprobe:string;ffmpegOk:boolean;ffprobeOk:boolean;canDownload:boolean};
 type JobStatus = {state:string;encodedMs:number;totalMs:number;directory:string;message:string};
 const fresh=():Project=>({version:1,name:"Untitled project",clips:[],crf:20,preset:"slow",crop:null});
+let savedProjects:string[]=[];
 let project=fresh(), selected=-1, repetition=0, projectPath:string|null=null, dirty=false, menuIndex=-1, update:Update|null=null, portable=false, projectsDir="", timelinePlaying=false, pendingSeek=0, activeJob=false, exported=false;
 let saving=false, downloadingTools=false, closing=false;
 let observer:IntersectionObserver|null=null;
@@ -31,7 +32,7 @@ root.innerHTML=`
 <header><div class="brand"><span>⚓</span><div><h1>Shipwright</h1><small>Video Assembly &amp; Compression</small></div></div><div class="actions">
 <button id="new">New</button><button id="import">Import folder</button><button id="importFiles">Import files</button><button id="open">Open project</button><button id="save">Save</button><button id="saveAs">Export project</button><button id="export" class="primary">Prepare encode</button><button id="settings">Settings</button></div></header>
 <main><section class="workspace"><div class="sectionHead"><h2 id="projectTitle">Untitled project</h2><span id="summary">0 clips</span></div>
-<div class="row wrap"><label class="field grow">Project name<input id="name"/></label><label class="field">Recent projects<select id="recent"><option value="">Choose…</option></select></label></div>
+<div class="row wrap"><label class="field grow">Project name<input id="name"/></label><label class="field">Saved &amp; recent projects<select id="recent"><option value="">Choose…</option></select></label></div>
 <div class="row wrap"><span id="toolState" class="hint">Checking media tools…</span><button id="configureTools" hidden>Configure media tools</button></div>
 <details id="projectMedia" class="tools" open><summary id="mediaSummary">Project media overview</summary><div id="mediaGroups"></div></details>
 <div id="importStatus" class="importStatus" role="status">Import a folder, select files, or drop videos here.</div>
@@ -43,7 +44,7 @@ root.innerHTML=`
 <details><summary>Crop black padding (optional)</summary><button id="cropDetect">Detect consistent borders</button><p id="cropHint" class="hint">Samples every clip before suggesting one consistent crop.</p><div class="grid"><label>Width<input id="cw" type="number" min="0" step="2"></label><label>Height<input id="ch" type="number" min="0" step="2"></label><label>X<input id="cx" type="number" min="0" step="2" value="0"></label><label>Y<input id="cy" type="number" min="0" step="2" value="0"></label></div><button id="cropApply">Apply crop</button> <button id="cropClear">Clear</button></details>
 <hr><h2>Encode job</h2><div class="row wrap"><button id="encode" disabled class="primary">Start encode</button><button id="cancel" hidden>Cancel</button></div><progress id="encodeProgress" max="100" value="0" hidden></progress><pre id="status" role="status">Ready.</pre>
 <hr><h2>Updates</h2><p id="version">Development</p><button id="check">Check for updates</button><button id="install" hidden>Install &amp; restart</button><pre id="changes"></pre></aside></main>
-<dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables.</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section></dialog>
+<dialog id="settingsDialog"><div class="sectionHead"><h2>Settings</h2><button id="closeSettings">Close</button></div><section class="tools"><h2>Media tools</h2><p id="settingsToolState" class="hint">Checking…</p><label class="field">FFprobe executable<input id="ffprobe" placeholder="ffprobe (PATH)"/><button id="chooseProbe">Browse</button></label><label class="field">FFmpeg executable<input id="ffmpeg" placeholder="ffmpeg (PATH)"/><button id="chooseFfmpeg">Browse</button></label><p class="hint">Use the one-click download on Windows x64, or browse to existing executables. Paths starting with ./ are relative to Shipwright-data (or the app data folder).</p><button id="checkTools">Check media tools</button> <button id="downloadTools" hidden class="primary">Download FFmpeg + FFprobe</button><p id="downloadStatus" class="hint" role="status"></p></section></dialog>
 <dialog id="unsavedDialog"><h2>Save project changes?</h2><p>Your timeline has unsaved changes.</p><form method="dialog" class="row wrap"><button value="save" class="primary" autofocus>Save</button><button value="discard">Discard</button><button value="cancel">Cancel</button></form></dialog>
 <dialog id="saveProgress"><div class="sectionHead"><h2>Saving project references</h2><button id="cancelSave">Cancel</button></div><p>Calculating SHA-256 for source files. Unchanged files use their stored hash. No videos are modified.</p><progress id="saveFileProgress" value="0" max="100"></progress><p id="saveProgressText" class="hint">Preparing…</p></dialog>
 <div id="menu" class="menu" hidden><button id="loop">Repeat +1</button><button id="unloop">Repeat −1</button><button id="top">Move to top</button><button id="omit">Remove clip</button></div>`;
@@ -156,7 +157,11 @@ function render(){
 }
 async function run(fn:()=>Promise<void>){try{await fn()}catch(e){status(e)}}
 function recent(){try{return JSON.parse(localStorage.getItem("recent")??"[]") as string[]}catch{return []}}
-function refreshRecent(){const select=$<HTMLSelectElement>("recent");select.replaceChildren(new Option("Choose…",""));for(const path of recent())select.append(new Option(path.split(/[\\/]/).at(-1)??path,path))}
+function refreshRecent(){
+ const select=$<HTMLSelectElement>("recent");select.replaceChildren(new Option("Choose…",""));
+ for(const path of [...new Set([...savedProjects,...recent()])]){const name=(path.split(/[\\/]/).at(-1)??path).replace(/\.shipwright\.json$/i,"");const option=new Option(name,path);option.title=path;select.append(option)}
+}
+async function refreshSavedProjects(){savedProjects=await invoke<string[]>("list_projects");refreshRecent()}
 function remember(path:string){localStorage.setItem("recent",JSON.stringify([path,...recent().filter(p=>p!==path)].slice(0,15)));refreshRecent();}
 function syncFields(){$<HTMLInputElement>("name").value=project.name;$<HTMLInputElement>("crf").value=String(project.crf);$<HTMLSelectElement>("preset").value=project.preset;setCropFields(project.crop);}
 function setCropFields(c:Crop|null){for(const [id,key] of [["cw","width"],["ch","height"],["cx","x"],["cy","y"]] as const)$<HTMLInputElement>(id).value=c?String(c[key]):key==="width"||key==="height"?"":"0"}
@@ -164,7 +169,7 @@ async function saveProject(saveAs=false){let path=saveAs?null:projectPath;
  if(!path){const safe=project.name.replace(/[<>:"/\\|?*]/g,"_")||"project";const sep=projectsDir.includes("\\")?"\\":"/";const p=await save({defaultPath:(projectsDir?projectsDir+sep:"")+safe+".shipwright.json",filters:[{name:"Shipwright project",extensions:["json"]}]});if(!p)return false;path=p.endsWith(".shipwright.json")?p:p+".shipwright.json"}
  if(saving)return false;
  saving=true;const modal=$<HTMLDialogElement>("saveProgress");$<HTMLButtonElement>("cancelSave").disabled=false;$<HTMLProgressElement>("saveFileProgress").value=0;$("saveProgressText").textContent="Preparing…";modal.showModal();
- try {project=await invoke<Project>("save_project",{path,project});projectPath=path;dirty=false;remember(path);render();status("Project saved with SHA-256 media references: "+path);return true;}
+ try {project=await invoke<Project>("save_project",{path,project});projectPath=path;dirty=false;remember(path);void refreshSavedProjects().catch(()=>{});render();status("Project saved with SHA-256 media references: "+path);return true;}
  finally{saving=false;modal.close();}
 
 }
@@ -181,9 +186,10 @@ $("new").onclick=()=>void run(async()=>{if(!await canDiscard())return;project=fr
 let importing=false;
 function importMessage(message:string,error=false){const el=$("importStatus");el.textContent=message;el.classList.toggle("error",error)}
 async function checkTools():Promise<ToolStatus>{
- const result=await invoke<ToolStatus>("check_tools",{ffmpeg:ffmpeg(),ffprobe:ffprobe()});
- if(!ffmpeg()&&result.ffmpegOk)$<HTMLInputElement>("ffmpeg").value=result.ffmpeg;
- if(!ffprobe()&&result.ffprobeOk)$<HTMLInputElement>("ffprobe").value=result.ffprobe;
+ const before={ffmpeg:ffmpeg(),ffprobe:ffprobe()};
+ const result=await invoke<ToolStatus>("check_tools",before);
+ for(const id of ["ffmpeg","ffprobe"] as const){const f=$<HTMLInputElement>(id);if(f.value===before[id]&&result[id==="ffmpeg"?"ffmpegOk":"ffprobeOk"]){f.value=result[id];localStorage.setItem(id,f.value)}}
+
  const missing=[!result.ffprobeOk?"FFprobe":null,!result.ffmpegOk?"FFmpeg":null].filter(Boolean);
  const message=missing.length?"Media tools: missing "+missing.join(" and "):"Media tools: ready";
  $("toolState").textContent=message;$("settingsToolState").textContent=message;
@@ -250,7 +256,7 @@ void listen<{completed:number;total:number;file:string;bytes:number;length:numbe
 });
 $("save").onclick=()=>void run(async()=>{await saveProject()});
 $("saveAs").onclick=()=>void run(async()=>{await saveProject(true)});
-$("open").onclick=()=>void run(async()=>{const p=await open({filters:[{name:"Shipwright project",extensions:["json"]}]});if(typeof p==="string")await load(p)});
+$("open").onclick=()=>void run(async()=>{const p=await open({defaultPath:projectsDir||undefined,filters:[{name:"Shipwright project",extensions:["json"]}]});if(typeof p==="string")await load(p)});
 $<HTMLSelectElement>("recent").onchange=e=>{const path=(e.target as HTMLSelectElement).value;if(path)void run(()=>load(path))};
 $("orderView").onclick=()=>{gridView=!gridView;localStorage.setItem("orderView",gridView?"grid":"list");render()};
 $("repeatLoops").onclick=()=>void run(async()=>{const loops=project.clips.filter(c=>/loop/i.test(c.label));if(!loops.length){status("No named loop clips found.");return}if(await ask(`Set ${loops.length} clips with 'loop' in their filename to two repetitions?`)){for(const c of loops)c.repeats=2;change()}});
@@ -287,7 +293,7 @@ void getCurrentWindow().onCloseRequested(async e=>{
   catch(err){importMessage(String(err),true)}finally{closing=false}
  }
 }).catch(e=>importMessage("Window close handler: "+e,true));
-void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");$("version").textContent=`${version} · ${channel}${portable?" · portable":""}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
+void run(async()=>{const version=await getVersion();const channel=await invoke<string>("release_channel");const signed=await invoke<boolean>("signing_enabled");portable=await invoke<boolean>("portable_mode");projectsDir=await invoke<string>("project_directory");void refreshSavedProjects().catch(e=>status("Could not list saved projects: "+e));$("version").textContent=`${version} · ${channel}${portable?" · portable":""}`;$<HTMLButtonElement>("check").disabled=!signed;if(!signed)$("changes").textContent="Unsigned development build. Updates are disabled.";else if(portable)$("changes").textContent="Portable edition: replace only the executable from a verified ZIP. Installer updates are disabled."});
 $("check").onclick=()=>void run(async()=>{try{update=await check();$("changes").textContent=update?`Version ${update.version}\n${update.body??""}`:"Up to date.";$("install").hidden=!update||portable;if(update&&portable)$("changes").textContent+="\nDownload the signed portable ZIP from the release page."}catch(e){$("changes").textContent=`Update check unavailable. Private GitHub releases require authorized distribution.\n${e}`}});
 $("install").onclick=()=>void run(async()=>{if(!update||portable||activeJob)return;if(dirty&&!await saveProject())return;if(!await ask(`Install signed version ${update.version} and restart?`))return;await update.downloadAndInstall(e=>{if(e.event==="Started")status("Downloading update…");if(e.event==="Finished")status("Verified download; installing…")});await relaunch()});
 syncFields();refreshRecent();render();
